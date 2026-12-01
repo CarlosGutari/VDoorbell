@@ -10,6 +10,7 @@ type AppEnv = Env & {
 type ChatMessage = { id: string; text: string; createdAt: string; from: "visitor" | "admin" };
 type ChatData = { createdAt: string; messages: ChatMessage[] };
 type SessionRole = "tester" | "admin";
+type SocketRole = "visitor" | "admin" | "registry";
 const HOUR = 3600;
 
 function json(value: unknown, status = 200): Response {
@@ -76,6 +77,65 @@ async function bodyValue(request: Request, field: string, max = 2200): Promise<s
 }
 
 export class MyDurableObject extends DurableObject<Env> {
+  // Hibernatable connections survive DO eviction without keeping CPU running.
+  async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return reject(426, "WebSocket upgrade required");
+    }
+    const role = request.headers.get("X-Internal-Socket-Role") as SocketRole | null;
+    if (role !== "visitor" && role !== "admin" && role !== "registry") {
+      return reject(403, "Forbidden");
+    }
+    if (role === "registry") {
+      // Only the dedicated registry object can serve this internal route.
+      if (request.url !== "https://internal.invalid/registry-socket") return reject(404, "Not found");
+    } else if (!await this.ctx.storage.get<ChatData>("chat")) {
+      return reject(404, "Chat closed");
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ role });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  // Messages continue to be sent over the authenticated HTTP API.
+  // Ignore unsolicited socket frames; only the server publishes updates.
+  async webSocketMessage(_ws: WebSocket, _message: string | ArrayBuffer): Promise<void> {}
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    try { ws.close(code, reason); } catch { try { ws.close(); } catch {} }
+  }
+
+  private broadcast(event: unknown): void {
+    const payload = JSON.stringify(event);
+    for (const ws of this.ctx.getWebSockets()) {
+      try { ws.send(payload); } catch { try { ws.close(); } catch {} }
+    }
+  }
+
+  async notifyChanged(): Promise<void> { this.broadcast({ type: "changed" }); }
+
+  // One-use websocket ticket: no visitor chat secret is placed in the URL.
+  async issueTicket(token: string): Promise<string | null> {
+    if (!await this.authorized(token)) return null;
+    const ticket = crypto.randomUUID() + crypto.randomUUID();
+    const now = Date.now();
+    const tickets = await this.ctx.storage.get<Record<string, number>>("socketTickets") ?? {};
+    for (const [k, exp] of Object.entries(tickets)) if (exp < now) delete tickets[k];
+    tickets[await sha256(ticket)] = now + 30_000;
+    await this.ctx.storage.put("socketTickets", tickets);
+    return ticket;
+  }
+  async consumeTicket(ticket: string): Promise<boolean> {
+    if (!/^[0-9a-f-]{72}$/.test(ticket)) return false;
+    const hash = await sha256(ticket);
+    const tickets = await this.ctx.storage.get<Record<string, number>>("socketTickets") ?? {};
+    const exp = tickets[hash];
+    delete tickets[hash];
+    await this.ctx.storage.put("socketTickets", tickets);
+    return typeof exp === "number" && exp >= Date.now() && !!await this.ctx.storage.get("chat");
+  }
   // Central registry and throttling, stored in the object named __registry__.
   async throttle(key: string, limit: number, windowSeconds: number): Promise<boolean> {
     const slot = `lim:${key}`;
@@ -87,11 +147,12 @@ export class MyDurableObject extends DurableObject<Env> {
   }
   async registerChat(id: string): Promise<void> {
     const ids = await this.ctx.storage.get<string[]>("chatIds") ?? [];
-    if (!ids.includes(id)) { ids.push(id); await this.ctx.storage.put("chatIds", ids); }
+    if (!ids.includes(id)) { ids.push(id); await this.ctx.storage.put("chatIds", ids); this.broadcast({ type: "changed" }); }
   }
   async listChatIds(): Promise<string[]> { return await this.ctx.storage.get<string[]>("chatIds") ?? []; }
   async unregisterChat(id: string): Promise<void> {
     await this.ctx.storage.put("chatIds", (await this.listChatIds()).filter(x => x !== id));
+    this.broadcast({ type: "changed" });
   }
   async initialize(token: string): Promise<void> {
     if (await this.ctx.storage.get("chat")) throw new Error("Already initialized");
@@ -114,9 +175,14 @@ export class MyDurableObject extends DurableObject<Env> {
     const message: ChatMessage = { id: crypto.randomUUID(), text, from, createdAt: new Date().toISOString() };
     chat.messages.push(message);
     await this.ctx.storage.put("chat", chat);
+    this.broadcast({ type: "message", message });
     return message;
   }
-  async adminDelete(): Promise<void> { await this.ctx.storage.deleteAll(); }
+  async adminDelete(): Promise<void> {
+    this.broadcast({ type: "closed" });
+    for (const ws of this.ctx.getWebSockets()) { try { ws.close(4000, "Chat closed"); } catch {} }
+    await this.ctx.storage.deleteAll();
+  }
 }
 
 export default {
@@ -172,6 +238,19 @@ export default {
 
     if (path.startsWith("/api/admin/")) {
       if (!admin) return reject(401, "Admin login required");
+      if (path === "/api/admin/events" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+        return registry.fetch(new Request("https://internal.invalid/registry-socket", {
+          headers: { Upgrade: "websocket", "X-Internal-Socket-Role": "registry" },
+        }));
+      }
+      const adminSocketMatch = path.match(/^\/api\/admin\/chats\/([0-9a-f-]{36})\/ws$/);
+      if (adminSocketMatch && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+        return env.MY_DURABLE_OBJECT.getByName(adminSocketMatch[1]).fetch(
+          new Request("https://internal.invalid/chat-socket", {
+            headers: { Upgrade: "websocket", "X-Internal-Socket-Role": "admin" },
+          })
+        );
+      }
       if (path === "/api/admin/chats" && request.method === "GET") {
         const ids = await registry.listChatIds();
         const chats = await Promise.all(ids.map(async id => {
@@ -193,6 +272,7 @@ export default {
         if (!text) return reject(400, "Invalid message");
         try {
           const msg = await stub.sendMessage(null, text, "admin");
+          if (msg) { try { await registry.notifyChanged(); } catch { /* message persisted; live list can recover */ } }
           return msg ? json(msg, 201) : reject(404, "Not found");
         } catch { return reject(400, "Message limit reached"); }
       }
@@ -213,6 +293,24 @@ export default {
       await registry.registerChat(chatId);
       return json({ chatId, token }, 201);
     }
+    // Visitors authenticate once over HTTP, then use a 30-second single-use ticket.
+    const ticketMatch = path.match(/^\/api\/chats\/([0-9a-f-]{36})\/ws-ticket$/);
+    if (ticketMatch && request.method === "POST") {
+      const token = request.headers.get("Authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? "";
+      if (!token) return reject(401, "Unauthorized");
+      const ticket = await env.MY_DURABLE_OBJECT.getByName(ticketMatch[1]).issueTicket(token);
+      return ticket ? json({ ticket }) : reject(401, "Unauthorized");
+    }
+    const visitorSocketMatch = path.match(/^\/api\/chats\/([0-9a-f-]{36})\/ws$/);
+    if (visitorSocketMatch && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      const ticket = url.searchParams.get("ticket") ?? "";
+      if (!ticket) return reject(401, "Missing ticket");
+      const stub = env.MY_DURABLE_OBJECT.getByName(visitorSocketMatch[1]);
+      if (!await stub.consumeTicket(ticket)) return reject(401, "Invalid or expired ticket");
+      return stub.fetch(new Request("https://internal.invalid/chat-socket", {
+        headers: { Upgrade: "websocket", "X-Internal-Socket-Role": "visitor" },
+      }));
+    }
     const match = path.match(/^\/api\/chats\/([0-9a-f-]{36})\/messages$/);
     if (match) {
       const token = request.headers.get("Authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? "";
@@ -227,6 +325,7 @@ export default {
         if (!text) return reject(400, "Invalid message");
         try {
           const msg = await stub.sendMessage(token, text, "visitor");
+          if (msg) { try { await registry.notifyChanged(); } catch { /* message persisted; live list can recover */ } }
           return msg ? json(msg, 201) : reject(401, "Unauthorized");
         } catch { return reject(400, "Message limit reached"); }
       }

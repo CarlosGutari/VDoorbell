@@ -1,16 +1,49 @@
 <!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timbre · Administración</title><style>:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:740px;margin:32px auto;padding:0 16px}main{background:white;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:11px 14px;cursor:pointer}button:disabled{opacity:.45}input{padding:11px;border-radius:8px;border:1px solid #bccace;min-width:0}#key{width:100%}#chats{display:flex;flex-wrap:wrap;gap:8px;margin:15px 0}.chat{background:#e7eeee;color:#204440}.chat.active{background:#1e5552;color:white}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:12px 0}.message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}form{display:flex;gap:8px}form input{flex:1}#error{color:#aa253a;white-space:pre-wrap}.danger{background:#b33f4c}#panel{display:none}small{color:#6b8085}</style></head>
-<body><main><h1>Panel de administración</h1><p>Acceso con cookie de sesión temporal. La clave no se guarda en el navegador.</p><section id="login"><form id="loginForm"><input id="key" type="password" required autocomplete="off" placeholder="Clave de administrador"><button>Acceder</button></form></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="logout" class="danger">Cerrar sesión</button></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Prueba con actualización cada 2 segundos. Aún no es una aplicación de producción.</small></div></main>
+<body><main><h1>Panel de administración</h1><p>Acceso con cookie de sesión temporal. La clave no se guarda en el navegador.</p><section id="login"><form id="loginForm"><input id="key" type="password" required autocomplete="off" placeholder="Clave de administrador"><button>Acceder</button></form></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="logout" class="danger">Cerrar sesión</button></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Actualización mediante WebSockets; comprobaciones de respaldo si se pierde la conexión. Aún es un entorno de pruebas.</small></div></main>
 <script>(()=>{const $=id=>document.getElementById(id);let selected=null,busy=false,authenticated=false;
+let listSocket=null, chatSocket=null, retryList=null, retryChat=null;
+let currentChatSocketId=null, listRetryCount=0, chatRetryCount=0;
+function wsUrl(path){return `${location.protocol==='https:'?'wss:':'ws:'}//${location.host}${path}`;}
+function closeListSocket(){if(retryList)clearTimeout(retryList);retryList=null;if(listSocket){listSocket.onclose=null;listSocket.close();listSocket=null;}}
+function closeChatSocket(){if(retryChat)clearTimeout(retryChat);retryChat=null;currentChatSocketId=null;if(chatSocket){chatSocket.onclose=null;chatSocket.close();chatSocket=null;}}
+function connectListSocket(){
+  if(!authenticated)return;
+  closeListSocket();
+  const socket=new WebSocket(wsUrl('/api/admin/events'));
+  listSocket=socket;
+  socket.onopen=()=>{listRetryCount=0;refreshList().catch(showError)};
+  socket.onmessage=e=>{try{if(JSON.parse(e.data).type==='changed')refreshList().catch(showError)}catch{}};
+  socket.onclose=()=>{if(listSocket!==socket)return;listSocket=null;if(!authenticated)return;
+    retryList=setTimeout(()=>{retryList=null;connectListSocket()},Math.min(30000,1000*2**Math.min(listRetryCount++,5)))};
+}
+function connectChatSocket(id){
+  closeChatSocket();
+  if(!authenticated||!id)return;
+  currentChatSocketId=id;
+  const socket=new WebSocket(wsUrl(`/api/admin/chats/${encodeURIComponent(id)}/ws`));
+  chatSocket=socket;
+  socket.onopen=()=>{chatRetryCount=0;refreshMessages().catch(showError)};
+  socket.onmessage=e=>{if(selected!==id)return;try{const d=JSON.parse(e.data);
+    if(d.type==='closed'){selected=null;closeChatSocket();$('chatPanel').style.display='none';refreshList().catch(showError)}
+    else if(d.type==='message')refreshMessages().catch(showError);
+  }catch{refreshMessages().catch(showError)}};
+  socket.onclose=()=>{if(chatSocket!==socket)return;chatSocket=null;
+    if(!authenticated||selected!==id)return;
+    retryChat=setTimeout(()=>{retryChat=null;connectChatSocket(id)},Math.min(30000,1000*2**Math.min(chatRetryCount++,5)))};
+}
 async function api(url,opts={}){const res=await fetch(url,{credentials:'same-origin',...opts});let data;try{data=await res.json()}catch{throw Error('Respuesta no válida')};if(!res.ok){const err=new Error(data.error||`HTTP ${res.status}`);err.status=res.status;throw err;}return data;}
 const showError=e=>{$('error').textContent=e?.message||String(e)};
-function state(isAuthenticated){authenticated=isAuthenticated;$('login').style.display=isAuthenticated?'none':'block';$('panel').style.display=isAuthenticated?'block':'none';if(!isAuthenticated){selected=null;$('chatPanel').style.display='none';}}
+function state(isAuthenticated){authenticated=isAuthenticated;$('login').style.display=isAuthenticated?'none':'block';$('panel').style.display=isAuthenticated?'block':'none';if(!isAuthenticated){selected=null;closeChatSocket();closeListSocket();$('chatPanel').style.display='none';}else if(!listSocket){connectListSocket();}}
 function renderMessages(messages){const box=$('messages');box.replaceChildren();for(const m of messages){const el=document.createElement('div');el.className='message '+(m.from==='admin'?'admin':'');const who=document.createElement('strong');who.textContent=m.from==='admin'?'Responsable':'Visitante';const body=document.createElement('div');body.textContent=m.text;el.append(who,body);box.append(el)}box.scrollTop=box.scrollHeight;}
-async function refreshList(){if(!authenticated)return;const d=await api('/api/admin/chats');const box=$('chats');box.replaceChildren();for(const c of d.chats){const btn=document.createElement('button');btn.className='chat'+(selected===c.id?' active':'');btn.textContent=`${c.id.slice(0,8)}… (${c.messageCount})`;btn.onclick=async()=>{selected=c.id;$('selected').textContent=`Chat ${selected}`;$('chatPanel').style.display='block';await refreshList();await refreshMessages()};box.append(btn)}if(selected&&!d.chats.some(c=>c.id===selected)){selected=null;$('chatPanel').style.display='none'}}
+async function refreshList(){if(!authenticated)return;const d=await api('/api/admin/chats');const box=$('chats');box.replaceChildren();for(const c of d.chats){const btn=document.createElement('button');btn.className='chat'+(selected===c.id?' active':'');btn.textContent=`${c.id.slice(0,8)}… (${c.messageCount})`;btn.onclick=async()=>{selected=c.id;$('selected').textContent=`Chat ${selected}`;$('chatPanel').style.display='block';connectChatSocket(selected);await refreshList();await refreshMessages()};box.append(btn)}if(selected&&!d.chats.some(c=>c.id===selected)){selected=null;closeChatSocket();$('chatPanel').style.display='none'}}
 async function refreshMessages(){if(!selected)return;const d=await api(`/api/admin/chats/${selected}`);renderMessages(d.messages)};
 $('loginForm').onsubmit=async ev=>{ev.preventDefault();try{await api('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('key').value})});$('key').value='';$('error').textContent='';state(true);await refreshList()}catch(e){showError(e)}};
 $('refreshChats').onclick=()=>refreshList().catch(showError);
 $('logout').onclick=async()=>{await api('/api/admin/logout',{method:'POST'});state(false)};
 $('sendForm').onsubmit=async e=>{e.preventDefault();if(!selected)return;const text=$('text').value.trim();if(!text)return;try{await api(`/api/admin/chats/${selected}/messages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});$('text').value='';await refreshMessages()}catch(e){showError(e)}};
-$('delete').onclick=async()=>{if(!selected||!confirm('¿Eliminar definitivamente este chat de prueba?'))return;try{await api(`/api/admin/chats/${selected}`,{method:'DELETE'});selected=null;$('chatPanel').style.display='none';await refreshList()}catch(e){showError(e)}};
-setInterval(async()=>{if(document.hidden||!authenticated||busy)return;busy=true;try{await refreshList();await refreshMessages()}catch(e){if(e.status===401)state(false);else showError(e)}finally{busy=false}},2000);
+$('delete').onclick=async()=>{if(!selected||!confirm('¿Eliminar definitivamente este chat de prueba?'))return;try{await api(`/api/admin/chats/${selected}`,{method:'DELETE'});selected=null;closeChatSocket();$('chatPanel').style.display='none';await refreshList()}catch(e){showError(e)}};
+setInterval(async()=>{if(document.hidden||!authenticated||busy)return;
+  if(listSocket?.readyState===WebSocket.OPEN && (!selected||chatSocket?.readyState===WebSocket.OPEN))return;
+  busy=true;try{await refreshList();await refreshMessages()}catch(e){if(e.status===401)state(false);else showError(e)}finally{busy=false}},15000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&authenticated){refreshList().catch(showError);refreshMessages().catch(showError)}});
 api('/api/admin/status').then(d=>{state(d.authenticated);if(d.authenticated)refreshList().catch(showError)}).catch(()=>state(false));})();</script></body></html>

@@ -8,7 +8,7 @@
 </style>
 </head><body><main><h1>🔔 Timbre virtual</h1><p>Prueba local del chat. Cada navegador crea una conversación privada.</p>
 <button id="create">Crear conversación</button><p id="status" class="status">Sin conversación</p><p id="error" role="alert"></p>
-<section id="chatPanel"><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Escribe un mensaje..." required autocomplete="off"><button>Enviar</button></form><p><small>Esta versión actualiza los mensajes cada 2 segundos. No hay aún notificaciones ni WebSockets.</small></p></section>
+<section id="chatPanel"><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Escribe un mensaje..." required autocomplete="off"><button>Enviar</button></form><p><small>Mensajes en tiempo real mediante WebSocket; sondeo de respaldo si se pierde la conexión.</small></p></section>
 </main>
 <script>
 (() => {
@@ -17,7 +17,60 @@
   let token = sessionStorage.getItem('test_chat_token');
   let busy = false;
   let epoch = 0;
-  let closedNotice = '';
+  let ws = null;
+  let retryTimer = null;
+  let retryCount = 0;
+  let socketEpoch = 0;
+
+  function disconnect() {
+    socketEpoch++;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    if (ws) { ws.onclose = null; ws.onerror = null; ws.onmessage = null; ws.close(); }
+    ws = null;
+  }
+  async function connectSocket() {
+    if (!chatId || !token) return;
+    const generation = socketEpoch;
+    const id = chatId;
+    try {
+      const { ticket } = await api(`/api/chats/${encodeURIComponent(id)}/ws-ticket`, {
+        method: 'POST', headers: auth()
+      });
+      if (generation !== socketEpoch || chatId !== id) return;
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${proto}//${location.host}/api/chats/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`);
+      ws = socket;
+      socket.onopen = () => {
+        if (generation !== socketEpoch) return socket.close();
+        retryCount = 0;
+        refresh(); // Recupera eventos que ocurrieran durante la conexión.
+      };
+      socket.onmessage = event => {
+        if (generation !== socketEpoch) return;
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === 'closed') resetClosedChat();
+          else if (data.type === 'message') refresh();
+        } catch { refresh(); }
+      };
+      socket.onclose = () => {
+        if (generation !== socketEpoch) return;
+        ws = null;
+        scheduleRetry();
+      };
+      socket.onerror = () => { /* onclose reintenta */ };
+    } catch (e) {
+      if (generation !== socketEpoch) return;
+      if (e.status === 401 || e.status === 404) resetClosedChat();
+      else scheduleRetry();
+    }
+  }
+  function scheduleRetry() {
+    if (!chatId || !token || retryTimer) return;
+    const delay = Math.min(30000, 1000 * (2 ** Math.min(retryCount++, 5)));
+    retryTimer = setTimeout(() => { retryTimer = null; connectSocket(); }, delay);
+  }
 
   async function api(url, opts = {}) {
     let response;
@@ -54,6 +107,7 @@
   }
 
   function resetClosedChat() {
+    disconnect();
     epoch++;
     chatId = null;
     token = null;
@@ -93,6 +147,8 @@
     $('chatPanel').style.display = 'block';
     $('create').disabled = true;
     refresh();
+    disconnect();
+    connectSocket();
   }
 
   $('create').onclick = async () => {
@@ -135,6 +191,10 @@
   };
 
   showChat();
-  setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+  // Respaldo poco frecuente cuando no hay socket activo; no polling continuo.
+  setInterval(() => {
+    if (!document.hidden && (!ws || ws.readyState !== WebSocket.OPEN)) refresh();
+  }, 15000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 })();
 </script></body></html>
