@@ -10,7 +10,11 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.10",
+    "@types/web-push": "^3.6.4",
     "typescript": "^5.5.2",
     "wrangler": "^4.168.0"
+  },
+  "dependencies": {
+    "web-push": "^4.0.0"
   }
 }

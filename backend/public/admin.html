@@ -1,5 +1,5 @@
 <!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timbre · Administración</title><style>:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:740px;margin:32px auto;padding:0 16px}main{background:white;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:11px 14px;cursor:pointer}button:disabled{opacity:.45}input{padding:11px;border-radius:8px;border:1px solid #bccace;min-width:0}#key{width:100%}#chats{display:flex;flex-wrap:wrap;gap:8px;margin:15px 0}.chat{background:#e7eeee;color:#204440}.chat.active{background:#1e5552;color:white}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:12px 0}.message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}form{display:flex;gap:8px}form input{flex:1}#error{color:#aa253a;white-space:pre-wrap}.danger{background:#b33f4c}#panel{display:none}small{color:#6b8085}</style></head>
-<body><main><h1>Panel de administración</h1><p>Acceso con cookie de sesión temporal. La clave no se guarda en el navegador.</p><section id="login"><form id="loginForm"><input id="key" type="password" required autocomplete="off" placeholder="Clave de administrador"><button>Acceder</button></form></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="logout" class="danger">Cerrar sesión</button></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Actualización mediante WebSockets; comprobaciones de respaldo si se pierde la conexión. Aún es un entorno de pruebas.</small></div></main>
+<body><main><h1>Panel de administración</h1><p>Acceso con cookie de sesión temporal. La clave no se guarda en el navegador.</p><section id="login"><form id="loginForm"><input id="key" type="password" required autocomplete="off" placeholder="Clave de administrador"><button>Acceder</button></form></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="enablePush" type="button">Activar avisos en este dispositivo</button> <button id="testPush" type="button">Probar notificación</button> <button id="logout" class="danger">Cerrar sesión</button></p><p id="pushStatus" aria-live="polite"></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Actualización mediante WebSockets; comprobaciones de respaldo si se pierde la conexión. Aún es un entorno de pruebas.</small></div></main>
 <script>(()=>{const $=id=>document.getElementById(id);let selected=null,busy=false,authenticated=false;
 let listSocket=null, chatSocket=null, retryList=null, retryChat=null;
 let currentChatSocketId=null, listRetryCount=0, chatRetryCount=0;
@@ -38,6 +38,30 @@ function renderMessages(messages){const box=$('messages');box.replaceChildren();
 async function refreshList(){if(!authenticated)return;const d=await api('/api/admin/chats');const box=$('chats');box.replaceChildren();for(const c of d.chats){const btn=document.createElement('button');btn.className='chat'+(selected===c.id?' active':'');btn.textContent=`${c.id.slice(0,8)}… (${c.messageCount})`;btn.onclick=async()=>{selected=c.id;$('selected').textContent=`Chat ${selected}`;$('chatPanel').style.display='block';connectChatSocket(selected);await refreshList();await refreshMessages()};box.append(btn)}if(selected&&!d.chats.some(c=>c.id===selected)){selected=null;closeChatSocket();$('chatPanel').style.display='none'}}
 async function refreshMessages(){if(!selected)return;const d=await api(`/api/admin/chats/${selected}`);renderMessages(d.messages)};
 $('loginForm').onsubmit=async ev=>{ev.preventDefault();try{await api('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('key').value})});$('key').value='';$('error').textContent='';state(true);await refreshList()}catch(e){showError(e)}};
+
+function vapidBytes(value){const padded=value+'='.repeat((4-value.length%4)%4);const bytes=atob(padded.replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(bytes,c=>c.charCodeAt(0))}
+$('enablePush').onclick=async()=>{
+  const out=$('pushStatus');
+  if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window)){out.textContent='Este navegador no admite Web Push.';return;}
+  try{
+    const conf=await api('/api/admin/push/config');
+    if(!conf.publicKey)throw Error('Falta configurar VAPID_PUBLIC_KEY en el servidor');
+    const permission=await Notification.requestPermission();
+    if(permission!=='granted'){out.textContent='Permiso de notificaciones no concedido.';return;}
+    const reg=await navigator.serviceWorker.register('/sw.js',{scope:'/'});
+    const ready=await navigator.serviceWorker.ready;
+    const existing=await ready.pushManager.getSubscription();
+    const sub=existing||await ready.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:vapidBytes(conf.publicKey)});
+    await api('/api/admin/push/subscribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sub.toJSON())});
+    out.textContent='Avisos activados para este navegador. Ya puedes cerrar esta pestaña.';
+  }catch(e){out.textContent='No se pudieron activar los avisos: '+(e.message||e)}
+};
+$('testPush').onclick=async()=>{
+  try{const r=await api('/api/admin/push/test',{method:'POST'});
+    $('pushStatus').textContent=`Envíos aceptados: ${r.sent}; errores: ${r.failed}. Comprueba las notificaciones del dispositivo.`;
+  }catch(e){$('pushStatus').textContent='Error en prueba: '+e.message}
+};
+
 $('refreshChats').onclick=()=>refreshList().catch(showError);
 $('logout').onclick=async()=>{await api('/api/admin/logout',{method:'POST'});state(false)};
 $('sendForm').onsubmit=async e=>{e.preventDefault();if(!selected)return;const text=$('text').value.trim();if(!text)return;try{await api(`/api/admin/chats/${selected}/messages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});$('text').value='';await refreshMessages()}catch(e){showError(e)}};

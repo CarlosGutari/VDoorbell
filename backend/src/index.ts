@@ -1,9 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
+import * as webpush from "web-push";
 
 type AppEnv = Env & {
   ADMIN_API_KEY?: string;
   TEST_ACCESS_KEY?: string;
   SESSION_SECRET?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
   ASSETS: { fetch(request: Request): Promise<Response> };
 };
 
@@ -11,6 +15,38 @@ type ChatMessage = { id: string; text: string; createdAt: string; from: "visitor
 type ChatData = { createdAt: string; messages: ChatMessage[] };
 type SessionRole = "tester" | "admin";
 type SocketRole = "visitor" | "admin" | "registry";
+type PushSubscriptionData = {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: { p256dh: string; auth: string };
+};
+function isPushSubscription(x: unknown): x is PushSubscriptionData {
+  if (!x || typeof x !== "object") return false;
+  const s = x as Partial<PushSubscriptionData>;
+  if (typeof s.endpoint !== "string" || s.endpoint.length > 2000) return false;
+  try { if (new URL(s.endpoint).protocol !== "https:") return false; } catch { return false; }
+  return !!s.keys && typeof s.keys.p256dh === "string" && typeof s.keys.auth === "string" &&
+    s.keys.p256dh.length < 512 && s.keys.auth.length < 512;
+}
+async function sendPushToAdmins(env: AppEnv, registry: DurableObjectStub<MyDurableObject>, event: { title: string; body: string; url: string; tag: string }): Promise<{ sent: number; failed: number }> {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT) return { sent: 0, failed: 0 };
+  const subscriptions = await registry.listPushSubscriptions();
+  if (!subscriptions.length) return { sent: 0, failed: 0 };
+  webpush.setVapidDetails(env.VAPID_SUBJECT, env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY);
+  let sent = 0, failed = 0;
+  await Promise.all(subscriptions.map(async sub => {
+    try {
+      await webpush.sendNotification(sub, JSON.stringify(event), { TTL: 300, urgency: "high" });
+      sent++;
+    } catch (error) {
+      failed++;
+      const status = (error as { statusCode?: number }).statusCode;
+      if (status === 404 || status === 410) await registry.removePushSubscription(sub.endpoint);
+      console.warn("Push delivery failed", status ?? "unknown");
+    }
+  }));
+  return { sent, failed };
+}
 const HOUR = 3600;
 
 function json(value: unknown, status = 200): Response {
@@ -136,6 +172,20 @@ export class MyDurableObject extends DurableObject<Env> {
     await this.ctx.storage.put("socketTickets", tickets);
     return typeof exp === "number" && exp >= Date.now() && !!await this.ctx.storage.get("chat");
   }
+  // Admin push subscriptions are persisted in the registry Durable Object.
+  async savePushSubscription(sub: PushSubscriptionData): Promise<void> {
+    const list = await this.listPushSubscriptions();
+    const kept = list.filter(x => x.endpoint !== sub.endpoint);
+    kept.push(sub);
+    await this.ctx.storage.put("adminPushSubscriptions", kept.slice(-5));
+  }
+  async listPushSubscriptions(): Promise<PushSubscriptionData[]> {
+    return await this.ctx.storage.get<PushSubscriptionData[]>("adminPushSubscriptions") ?? [];
+  }
+  async removePushSubscription(endpoint: string): Promise<void> {
+    const list = await this.listPushSubscriptions();
+    await this.ctx.storage.put("adminPushSubscriptions", list.filter(x => x.endpoint !== endpoint));
+  }
   // Central registry and throttling, stored in the object named __registry__.
   async throttle(key: string, limit: number, windowSeconds: number): Promise<boolean> {
     const slot = `lim:${key}`;
@@ -186,7 +236,7 @@ export class MyDurableObject extends DurableObject<Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const e = env as AppEnv;
     const url = new URL(request.url);
     const path = url.pathname;
@@ -200,6 +250,12 @@ export default {
     const ip = request.headers.get("CF-Connecting-IP") ?? "local";
     // Hash for short-term quotas; avoid storing raw IP addresses.
     const ipKey = (await sha256(ip + e.SESSION_SECRET)).slice(0, 24);
+    if (path === "/sw.js" && request.method === "GET") {
+      const asset = await e.ASSETS.fetch(request);
+      const headers = new Headers(asset.headers);
+      headers.set("Cache-Control", "no-cache");
+      return new Response(asset.body, { status: asset.status, headers });
+    }
     const gate = await hasSession(request, "tester", e.SESSION_SECRET);
     const admin = gate && await hasSession(request, "admin", e.SESSION_SECRET);
 
@@ -251,6 +307,24 @@ export default {
           })
         );
       }
+      if (path === "/api/admin/push/config" && request.method === "GET") {
+        return json({ publicKey: e.VAPID_PUBLIC_KEY ?? "" });
+      }
+      if (path === "/api/admin/push/subscribe" && request.method === "POST") {
+        let subscription: unknown;
+        try { subscription = await request.json(); } catch { return reject(400, "Invalid subscription"); }
+        if (!isPushSubscription(subscription)) return reject(400, "Invalid subscription");
+        await registry.savePushSubscription(subscription);
+        return json({ ok: true });
+      }
+      if (path === "/api/admin/push/test" && request.method === "POST") {
+        const result = await sendPushToAdmins(e, registry, {
+          title: "Prueba del timbre virtual",
+          body: "Notificación enviada desde tu panel de administración.",
+          url: "/admin.html", tag: "timbre-test-" + crypto.randomUUID(),
+        });
+        return json(result);
+      }
       if (path === "/api/admin/chats" && request.method === "GET") {
         const ids = await registry.listChatIds();
         const chats = await Promise.all(ids.map(async id => {
@@ -291,6 +365,12 @@ export default {
       const token = crypto.randomUUID() + crypto.randomUUID();
       await env.MY_DURABLE_OBJECT.getByName(chatId).initialize(token);
       await registry.registerChat(chatId);
+      // Do not delay the visitor's confirmation while contacting push services.
+      ctx.waitUntil(sendPushToAdmins(e, registry, {
+        title: "🔔 Timbre virtual",
+        body: "Hay una nueva conversación pendiente de atención.",
+        url: "/admin.html", tag: "new-chat-" + chatId,
+      }).catch(err => console.warn("Push processing failed", String(err))));
       return json({ chatId, token }, 201);
     }
     // Visitors authenticate once over HTTP, then use a 30-second single-use ticket.
