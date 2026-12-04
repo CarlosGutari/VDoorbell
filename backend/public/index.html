@@ -4,17 +4,36 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Timbre virtual · Visitante (prueba)</title>
 <style>
-:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:620px;margin:32px auto;padding:0 16px}main{background:#fff;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:12px 18px;cursor:pointer}button:disabled{opacity:.45;cursor:default}input{padding:12px;border-radius:9px;border:1px solid #bccace;flex:1;min-width:0}form{display:flex;gap:8px}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:18px 0} .message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}.status{font-size:.88rem;color:#456770}small{color:#6b8085}#chatPanel{display:none}#error{color:#aa253a;white-space:pre-wrap}
+:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:620px;margin:32px auto;padding:0 16px}main{background:#fff;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:12px 18px;cursor:pointer}button:disabled{opacity:.45;cursor:default}input{padding:12px;border-radius:9px;border:1px solid #bccace;flex:1;min-width:0}form{display:flex;gap:8px}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:18px 0} .message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}.status{font-size:.88rem;color:#456770}small{color:#6b8085}#chatPanel{display:none}#deferred{display:none;background:#eef5f3;border:1px solid #b8d5d0;border-radius:12px;padding:15px;margin-top:18px}#contactFields{display:none;margin-top:12px}#contactFields form{flex-wrap:wrap}#contactFields input{min-width:170px}#deferred button{margin:4px 4px 4px 0}.secondary{background:#e2ebea;color:#183d39}#deferredStatus{font-size:.9rem;color:#355852}#error{color:#aa253a;white-space:pre-wrap}
 </style>
 </head><body><main><h1>🔔 Timbre virtual</h1><p>Prueba local del chat. Cada navegador crea una conversación privada.</p>
 <button id="create">Crear conversación</button><p id="status" class="status">Sin conversación</p><p id="error" role="alert"></p>
-<section id="chatPanel"><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Escribe un mensaje..." required autocomplete="off"><button>Enviar</button></form><p><small>Mensajes en tiempo real mediante WebSocket; sondeo de respaldo si se pierde la conexión.</small></p></section>
+<section id="chatPanel"><p id="waitNote" class="status" aria-live="off"></p><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Escribe un mensaje..." required autocomplete="off"><button>Enviar</button></form><p><small>Mensajes en tiempo real mediante WebSocket; sondeo de respaldo si se pierde la conexión.</small></p>
+<section id="deferred"><strong id="deferredTitle">Todavía no hemos podido atenderte.</strong>
+<p>Si no puedes esperar, puedes elegir varias opciones: recibir un aviso, dejar un teléfono o un correo. La conversación seguirá abierta hasta que el responsable la cierre.</p>
+<div id="contactOptions"><button type="button" id="pushChoice">🔔 Avísame cuando respondan</button><button type="button" id="phoneChoice" class="secondary">📞 Dejar teléfono</button><button type="button" id="emailChoice" class="secondary">✉️ Dejar correo</button></div>
+<div id="savedContacts" aria-live="polite"></div>
+<div id="contactFields"><form id="contactForm"><input id="contactValue" required maxlength="200" autocomplete="off"><button id="contactSave">Guardar</button></form></div>
+<p id="deferredStatus" role="status"></p>
+</section></section>
 </main>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
   let chatId = sessionStorage.getItem('test_chat_id');
   let token = sessionStorage.getItem('test_chat_token');
+  // Solo se conserva en localStorage cuando el visitante acepta avisos para volver tras cerrar Chrome.
+  if (!chatId || !token) {
+    try { const saved=JSON.parse(localStorage.getItem('tv_visitor_resume')||'null');
+      if(saved?.chatId && saved?.token) {chatId=saved.chatId;token=saved.token;} }catch{}
+  }
+  let chatCreatedAt=0, waitSeconds=120, adminAnswered=false, savedContacts={}, selectedContact=null;
+  // El reloj del visitante puede estar adelantado: el servidor manda el suyo.
+  // performance.now() hace avanzar la estimación sin depender de Date.now() local.
+  let serverTimeAtSync=0, monotonicAtSync=0;
+  function serverNowMs() {
+    return serverTimeAtSync ? serverTimeAtSync+(performance.now()-monotonicAtSync) : 0;
+  }
   let busy = false;
   let epoch = 0;
   let ws = null;
@@ -113,6 +132,10 @@
     token = null;
     sessionStorage.removeItem('test_chat_id');
     sessionStorage.removeItem('test_chat_token');
+    try { localStorage.removeItem('tv_visitor_resume'); } catch {}
+    chatCreatedAt=0;adminAnswered=false;savedContacts={};selectedContact=null;serverTimeAtSync=0;monotonicAtSync=0;
+    $('savedContacts').replaceChildren();$('deferredStatus').textContent='';
+    $('deferred').style.display='none';$('waitNote').textContent='';
     $('chatPanel').style.display = 'none';
     $('create').disabled = false;
     $('messages').replaceChildren();
@@ -131,6 +154,23 @@
       });
       if (requestEpoch !== epoch) return;
       render(d.messages);
+      chatCreatedAt=Date.parse(d.createdAt)||0;
+      // Leer la hora oficial del backend. Esto evita que se muestren los botones
+      // antes de que Durable Object acepte guardar la opción de contacto.
+      const serverTime=Date.parse(d.serverNow);
+      if(Number.isFinite(serverTime)){
+        serverTimeAtSync=serverTime;
+        monotonicAtSync=performance.now();
+      } else {
+        serverTimeAtSync=0;
+        monotonicAtSync=0;
+      }
+      waitSeconds=d.waitSeconds||120;
+      adminAnswered=d.messages.some(m=>m.from==='admin');
+      savedContacts=d.deferredContacts||{};
+      if(d.deferredContact && !savedContacts[d.deferredContact.mode])
+        savedContacts[d.deferredContact.mode]=d.deferredContact;
+      renderDeferred();
       $('status').textContent = `Chat activo: ${chatId.slice(0, 8)}…`;
       $('error').textContent = '';
     } catch (e) {
@@ -146,10 +186,89 @@
     if (!chatId || !token) return;
     $('chatPanel').style.display = 'block';
     $('create').disabled = true;
+    renderDeferred();
     refresh();
     disconnect();
     connectSocket();
   }
+
+  function renderDeferred() {
+    const now=serverNowMs();
+    const elapsed=now&&chatCreatedAt ? now-chatCreatedAt : 0;
+    // 500 ms de margen impiden mostrar las opciones justo en el límite.
+    const waiting=!!chatId && !!chatCreatedAt && !!now && !adminAnswered && elapsed>=waitSeconds*1000+500;
+    $('deferred').style.display=waiting?'block':'none';
+    $('waitNote').textContent=adminAnswered?'El responsable ya ha respondido.':
+      (chatCreatedAt?(waiting?'Puedes seguir esperando o dejar tus datos de contacto.':
+      (!now?'Comprobando el tiempo de espera con el servidor…':
+      `Si no recibes respuesta, en ${Math.max(1,Math.ceil((waitSeconds*1000+500-elapsed)/1000))} s podrás elegir cómo contactar más tarde.`)):'');
+    if(!waiting)return;
+    $('deferredTitle').textContent=Object.keys(savedContacts).length
+      ? 'Tus opciones de contacto están guardadas.' : 'Todavía no hemos podido atenderte.';
+    $('contactOptions').style.display='block';
+    $('pushChoice').disabled=!!savedContacts.push;
+    $('pushChoice').textContent=savedContacts.push?'✅ Avisos activados':'🔔 Avísame cuando respondan';
+    $('phoneChoice').textContent=savedContacts.phone?'📞 Cambiar teléfono':'📞 Dejar teléfono';
+    $('emailChoice').textContent=savedContacts.email?'✉️ Cambiar correo':'✉️ Dejar correo';
+    $('contactFields').style.display=selectedContact==='phone'||selectedContact==='email'?'block':'none';
+    const saved=$('savedContacts');saved.replaceChildren();
+    const labels={push:'🔔 Te avisaremos cuando respondan.',phone:'📞 Teléfono guardado: ',email:'✉️ Correo guardado: '};
+    for(const mode of ['push','phone','email']){
+      const contact=savedContacts[mode];if(!contact)continue;
+      const line=document.createElement('p');line.className='status';
+      line.textContent=labels[mode]+(contact.value||'');saved.append(line);
+    }
+  }
+  async function saveContact(mode,value) {
+    if(!chatId||!token)return;
+    await api(`/api/chats/${encodeURIComponent(chatId)}/contact`,{
+      method:'POST',headers:{...auth(),'Content-Type':'application/json'},
+      body:JSON.stringify({mode,...(value?{value}:{})})
+    });
+    selectedContact=null;
+    await refresh();
+  }
+  function vapidBytes(value){const padded=value+'='.repeat((4-value.length%4)%4);const bytes=atob(padded.replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(bytes,c=>c.charCodeAt(0))}
+  $('pushChoice').onclick=async()=>{
+    if(savedContacts.push)return;
+    $('deferredStatus').textContent='Preparando las notificaciones…';
+    // En iOS una pestaña de Safari no puede suscribirse a Web Push: requiere PWA instalada.
+    const ios=/iPad|iPhone|iPod/.test(navigator.userAgent)||
+      (navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+    const standalone=window.matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
+    if(ios&&!standalone){
+      $('deferredStatus').textContent='En iPhone los avisos requieren añadir esta web a la pantalla de inicio y abrirla desde allí. Puedes dejar teléfono o correo.';
+      return;
+    }
+    if(!('serviceWorker'in navigator)||!('PushManager'in window)||!('Notification'in window)){
+      $('deferredStatus').textContent='Este navegador no permite notificaciones Web Push. Puedes dejar teléfono o correo.';return;
+    }
+    try{
+      // Pedir permiso en el propio gesto del usuario, especialmente importante en móviles.
+      const permission=await Notification.requestPermission();
+      if(permission!=='granted')throw Error('No has concedido permiso de notificaciones');
+      const conf=await api('/api/visitor/push/config');
+      if(!conf.publicKey)throw Error('Notificaciones no configuradas en el servidor');
+      await navigator.serviceWorker.register('/sw.js',{scope:'/'});
+      const reg=await navigator.serviceWorker.ready;
+      const existing=await reg.pushManager.getSubscription();
+      const sub=existing||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:vapidBytes(conf.publicKey)});
+      await api(`/api/chats/${encodeURIComponent(chatId)}/push-subscribe`,{method:'POST',headers:{...auth(),'Content-Type':'application/json'},body:JSON.stringify(sub.toJSON())});
+      await saveContact('push');
+      try{localStorage.setItem('tv_visitor_resume',JSON.stringify({chatId,token}));}catch{}
+      $('deferredStatus').textContent='Avisos activados. Puedes cerrar esta pestaña.';
+    }catch(e){if(e.message==='Not yet available'){await refresh();$('deferredStatus').textContent='Aún no han transcurrido los 2 minutos completos. Inténtalo cuando aparezcan las opciones.';}else $('deferredStatus').textContent='No se pudieron activar los avisos: '+(e.message||e)}
+  };
+  for(const [button,mode] of [['phoneChoice','phone'],['emailChoice','email']]){
+    $(button).onclick=()=>{selectedContact=mode;$('contactValue').value='';$('contactValue').type=mode==='email'?'email':'tel';$('contactValue').placeholder=mode==='email'?'Correo para responderte':'Teléfono de contacto';$('contactValue').maxLength=mode==='email'?200:24;renderDeferred();$('contactValue').focus()};
+  }
+  $('contactForm').onsubmit=async e=>{
+    e.preventDefault();if(!selectedContact)return;
+    const value=$('contactValue').value.trim();
+    try{await saveContact(selectedContact,value);$('deferredStatus').textContent='Datos guardados. Puedes elegir otra opción o cerrar la página.';}
+    catch(err){if(err.message==='Not yet available'){await refresh();$('deferredStatus').textContent='Aún no han transcurrido los 2 minutos completos. Inténtalo cuando aparezcan las opciones.';}else $('deferredStatus').textContent='No se pudo guardar: '+(err.message||err)}
+  };
+  setInterval(()=>{if(chatId && !adminAnswered)renderDeferred()},1000);
 
   $('create').onclick = async () => {
     $('create').disabled = true;

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Timbre Virtual — Diagnóstico Push (temporal)</title>
+<style>
+:root {color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#10151d;color:#eef3fa}
+body{margin:0 auto;padding:18px 14px 60px;max-width:960px} h1{font-size:1.55rem;margin:10px 0} p{line-height:1.45;color:#bcc9d8}
+.card{background:#1b2430;border:1px solid #354354;border-radius:12px;padding:14px;margin:12px 0}
+button{border:1px solid #70849b;background:#283646;color:#fff;padding:11px 14px;border-radius:8px;font-size:0.95rem;margin:3px 4px 3px 0}
+button:active{background:#435a71} small,.muted{color:#bdc9d8} .good{color:#81dba4} .warn{color:#ffc57c}
+.event{border-bottom:1px solid #354354;padding:12px 0} .event:last-child{border-bottom:0} .event strong{font-size:1.1rem}
+.kv{display:grid;grid-template-columns:1fr auto;gap:6px 12px;font-size:.94rem;margin:8px 0} .kv span:nth-child(odd){color:#bec9d5}
+code{overflow-wrap:anywhere} #status{font-weight:600} .chip{display:inline-block;background:#31465a;border-radius:5px;padding:3px 8px}
+</style></head>
+<body>
+<h1>Diagnostico de Web Push</h1>
+<p>Esta pagina lee los tiempos guardados <b>en este mismo dispositivo</b> por el service worker. No transmite registros al servidor. Abrela en el <b>POCO M7 con Chrome</b>, despues de recibir las notificaciones.</p>
+<div class="card">
+<div id="status">Comprobando...</div><div id="swVersion" class="muted"></div>
+<div style="margin-top:12px"><button id="refresh">Actualizar resultados</button><button id="update">Actualizar service worker</button><button id="copy">Copiar resultados</button><button id="clear">Borrar registro local</button></div>
+</div>
+<div class="card">
+<b>Como interpretar la medida</b>
+<p>Si una notificacion de chat tiene <b>40-60 s</b> entre «envio iniciado en Cloudflare» y «evento push recibido», pero una prueba tiene pocos segundos, el retraso ocurre <b>antes de que el service worker reciba ese evento</b>.</p>
+<p>Si el evento se recibe rapidamente y <code>showNotification()</code> termina enseguida, pero el aviso emerge mucho mas tarde, el problema apunta a su <b>presentacion por Chrome/Android</b>.</p>
+<small>La hora del servidor y la del telefono deben estar sincronizadas; ambas deben tener fecha y hora automaticas. «ShowNotification terminado» NO es una confirmacion de visualizacion por el sistema operativo.</small>
+</div>
+<div id="events" class="card">Sin datos todavia.</div>
+<script>
+'use strict';
+const DB='tv-push-audit-v1', EXPECTED='push-audit-1';
+let rows=[];
+const $=id=>document.getElementById(id);
+function stamp(ms){return Number.isFinite(ms)?new Date(ms).toLocaleString('es-ES',{dateStyle:'short',timeStyle:'medium',hour12:false}):'No disponible'}
+function seconds(ms){return Number.isFinite(ms)?(ms/1000).toFixed(2)+' s':'Sin dato'}
+function opening(){return new Promise((resolve,reject)=>{const req=indexedDB.open(DB,1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('events'))req.result.createObjectStore('events',{keyPath:'id'})};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}
+async function listRows(){const db=await opening();try{return await new Promise((resolve,reject)=>{const tx=db.transaction('events','readonly');const req=tx.objectStore('events').getAll();req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}finally{db.close()}}
+async function clearRows(){const db=await opening();try{await new Promise((resolve,reject)=>{const tx=db.transaction('events','readwrite');tx.objectStore('events').clear();tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)})}finally{db.close()}}
+function makeCell(box,text,isLabel=false){const span=document.createElement('span');span.textContent=text;if(isLabel)span.className='muted';box.append(span)}
+function render(){const root=$('events');root.replaceChildren();if(!rows.length){root.textContent='Todavia no hay eventos registrados. Pulsa «Actualizar service worker» y despues realiza una prueba con la pantalla apagada.';return}
+ for(const row of rows){const e=document.createElement('div');e.className='event';const h=document.createElement('strong');h.textContent=row.source==='chat'?'Nueva conversacion':row.source==='test'?'Prueba del administrador':'Aviso sin clasificar';e.append(h);
+ const tag=document.createElement('div');tag.className='muted';tag.textContent=`Identificador: ${row.tag || row.id}`;e.append(tag);
+ const d=document.createElement('div');d.className='kv';const fields=[
+ ['Envio iniciado (Cloudflare)',stamp(row.sentAt)],
+ ['Evento push recibido (Chrome)',stamp(row.receivedAt)],
+ ['Espera hasta evento push',seconds(row.sentAt!==null?row.receivedAt-row.sentAt:null)],
+ ['showNotification invocado',stamp(row.showCalledAt)],
+ ['showNotification terminado',stamp(row.showFinishedAt)],
+ ['Tiempo de showNotification',seconds(row.showFinishedAt!==null?row.showFinishedAt-row.showCalledAt:null)],
+ ['Error de showNotification',row.showError||'Ninguno']];for(const [a,b] of fields){makeCell(d,a,true);makeCell(d,b)}e.append(d);root.append(e)}
+}
+async function refresh(){try{rows=(await listRows()).sort((a,b)=>b.receivedAt-a.receivedAt).slice(0,60);$('status').textContent=`Eventos registrados: ${rows.length}`;render()}catch(error){$('status').textContent='Error leyendo IndexedDB: '+error.message}}
+async function ping(reg){if(!reg?.active)return 'No hay SW activo';return new Promise(resolve=>{const channel=new MessageChannel();let finished=false;const tid=setTimeout(()=>{if(!finished){finished=true;resolve('Sin respuesta del SW; posible version antigua')}},3000);channel.port1.onmessage=e=>{if(finished)return;finished=true;clearTimeout(tid);resolve(e.data?.version||'Version desconocida')};reg.active.postMessage({type:'TV_DIAG_PING'},[channel.port2])})}
+async function showVersion(){if(!('serviceWorker' in navigator)){$('swVersion').textContent='Este navegador no admite service worker';return}const reg=await navigator.serviceWorker.getRegistration('/');const version=await ping(reg);$('swVersion').textContent='Version activa del service worker: '+version+(version===EXPECTED?' (correcta)':' (debe actualizarse)')}
+$('refresh').onclick=refresh;
+$('update').onclick=async()=>{try{const reg=await navigator.serviceWorker.register('/sw.js',{scope:'/',updateViaCache:'none'});await reg.update();await new Promise(r=>setTimeout(r,1200));await showVersion();await refresh()}catch(e){$('swVersion').textContent='Error actualizando SW: '+e.message}};
+$('clear').onclick=async()=>{if(!confirm('¿Borrar solo el historial local de diagnostico?'))return;await clearRows();await refresh()};
+$('copy').onclick=async()=>{const info=rows.map(r=>({tipo:r.source,identificador:r.tag,envioCloudflare:stamp(r.sentAt),recibidoChrome:stamp(r.receivedAt),retrasoSegundos:r.sentAt!==null?Number(((r.receivedAt-r.sentAt)/1000).toFixed(2)):null,showNotificacionMs:r.showFinishedAt!==null?r.showFinishedAt-r.showCalledAt:null,error:r.showError}));try{await navigator.clipboard.writeText(JSON.stringify(info,null,2));$('status').textContent='Resultados copiados: pegalos en el chat'}catch(e){$('status').textContent='Error al copiar: '+e.message}};
+showVersion().then(refresh).catch(e=>{$('status').textContent=String(e)});
+</script></body></html>

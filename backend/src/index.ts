@@ -12,7 +12,24 @@ type AppEnv = Env & {
 };
 
 type ChatMessage = { id: string; text: string; createdAt: string; from: "visitor" | "admin" };
-type ChatData = { createdAt: string; messages: ChatMessage[] };
+type ContactMode = "push" | "phone" | "email";
+type DeferredContact = { mode: ContactMode; value?: string; createdAt: string };
+type DeferredContacts = Partial<Record<ContactMode, DeferredContact>>;
+type ChatData = {
+  createdAt: string;
+  messages: ChatMessage[];
+  deferredContacts?: DeferredContacts;
+  // Compatibility with a previous experimental contact version.
+  deferredContact?: DeferredContact;
+};
+// Tiempo de espera desde la creación del chat; cambiar aquí si se revisa el diseño.
+const CONTACT_WAIT_SECONDS = 120;
+function contactsOf(chat: ChatData): DeferredContacts {
+  const all: DeferredContacts = { ...(chat.deferredContacts ?? {}) };
+  if (chat.deferredContact && !all[chat.deferredContact.mode])
+    all[chat.deferredContact.mode] = chat.deferredContact;
+  return all;
+}
 type SessionRole = "tester" | "admin";
 type SocketRole = "visitor" | "admin" | "registry";
 type PushSubscriptionData = {
@@ -28,7 +45,7 @@ function isPushSubscription(x: unknown): x is PushSubscriptionData {
   return !!s.keys && typeof s.keys.p256dh === "string" && typeof s.keys.auth === "string" &&
     s.keys.p256dh.length < 512 && s.keys.auth.length < 512;
 }
-async function sendPushToAdmins(env: AppEnv, registry: DurableObjectStub<MyDurableObject>, event: { title: string; body: string; url: string; tag: string }): Promise<{ sent: number; failed: number }> {
+async function sendPushToAdmins(env: AppEnv, registry: DurableObjectStub<MyDurableObject>, event: { title: string; body: string; url: string; tag: string; source?: "test" | "chat" }): Promise<{ sent: number; failed: number }> {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT) return { sent: 0, failed: 0 };
   const subscriptions = await registry.listPushSubscriptions();
   if (!subscriptions.length) return { sent: 0, failed: 0 };
@@ -36,7 +53,8 @@ async function sendPushToAdmins(env: AppEnv, registry: DurableObjectStub<MyDurab
   let sent = 0, failed = 0;
   await Promise.all(subscriptions.map(async sub => {
     try {
-      await webpush.sendNotification(sub, JSON.stringify(event), { TTL: 300, urgency: "high" });
+      const sentAt = Date.now(); // Marca de tiempo de este intento de envio.
+      await webpush.sendNotification(sub, JSON.stringify({ ...event, sentAt }), { TTL: 300, urgency: "high" });
       sent++;
     } catch (error) {
       failed++;
@@ -46,6 +64,29 @@ async function sendPushToAdmins(env: AppEnv, registry: DurableObjectStub<MyDurab
     }
   }));
   return { sent, failed };
+}
+// Se avisa una sola vez cuando el administrador responde a un visitante que solicitó Push.
+async function sendPushToVisitor(env: AppEnv, chat: DurableObjectStub<MyDurableObject>, chatId: string): Promise<void> {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT) return;
+  const subscriptions = await chat.getVisitorPushSubscriptions();
+  if (!subscriptions.length) return;
+  webpush.setVapidDetails(env.VAPID_SUBJECT, env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY);
+  await Promise.all(subscriptions.map(async sub => {
+    try {
+      await webpush.sendNotification(sub, JSON.stringify({
+        title: "🔔 Te han respondido",
+        body: "Tienes una respuesta en el timbre virtual.",
+        url: "/index.html?chat=" + encodeURIComponent(chatId),
+        tag: "visitor-reply-" + chatId,
+        source: "visitor",
+        sentAt: Date.now(),
+      }), { TTL: 3600, urgency: "high" });
+    } catch (error) {
+      const status = (error as { statusCode?: number }).statusCode;
+      if (status === 404 || status === 410) await chat.removeVisitorPushSubscription(sub.endpoint);
+      console.warn("Visitor push failed", status ?? "unknown");
+    }
+  }));
 }
 const HOUR = 3600;
 
@@ -186,6 +227,43 @@ export class MyDurableObject extends DurableObject<Env> {
     const list = await this.listPushSubscriptions();
     await this.ctx.storage.put("adminPushSubscriptions", list.filter(x => x.endpoint !== endpoint));
   }
+  // Suscripciones push de visitantes, aisladas por conversación.
+  async saveVisitorPushSubscription(token: string, sub: PushSubscriptionData): Promise<boolean> {
+    if (!await this.authorized(token) || !await this.ctx.storage.get("chat")) return false;
+    const list = await this.getVisitorPushSubscriptions();
+    await this.ctx.storage.put("visitorPushSubscriptions", [...list.filter(x => x.endpoint !== sub.endpoint), sub].slice(-3));
+    return true;
+  }
+  async getVisitorPushSubscriptions(): Promise<PushSubscriptionData[]> {
+    return await this.ctx.storage.get<PushSubscriptionData[]>("visitorPushSubscriptions") ?? [];
+  }
+  async removeVisitorPushSubscription(endpoint: string): Promise<void> {
+    const list = await this.getVisitorPushSubscriptions();
+    await this.ctx.storage.put("visitorPushSubscriptions", list.filter(x => x.endpoint !== endpoint));
+  }
+  async setDeferredContact(token: string, mode: ContactMode, value?: string): Promise<string> {
+    if (!await this.authorized(token)) return "Unauthorized";
+    const chat = await this.ctx.storage.get<ChatData>("chat");
+    if (!chat) return "Closed";
+    if (Date.now() - new Date(chat.createdAt).getTime() < CONTACT_WAIT_SECONDS * 1000) return "Not yet available";
+    if (chat.messages.some(x => x.from === "admin")) return "Administrator already replied";
+    if (mode === "push" && !(await this.getVisitorPushSubscriptions()).length) return "Push subscription required";
+    if (mode === "phone" && (!value || !/^\+?[0-9][0-9 ()-]{5,23}$/.test(value))) return "Invalid phone number";
+    if (mode === "email" && (!value || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) || value.length > 200)) return "Invalid email";
+    const all = contactsOf(chat);
+    // Se puede registrar una alternativa distinta o actualizar teléfono/correo.
+    all[mode] = { mode, ...(value ? { value } : {}), createdAt: new Date().toISOString() };
+    chat.deferredContacts = all;
+    delete chat.deferredContact;
+    await this.ctx.storage.put("chat", chat);
+    this.broadcast({ type: "changed" });
+    return "ok";
+  }
+  // Algunos despliegues anteriores programaban un borrado a las 24 horas.
+  // Si queda una alarma antigua, se consume SIN borrar la conversación.
+  async alarm(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
+  }
   // Central registry and throttling, stored in the object named __registry__.
   async throttle(key: string, limit: number, windowSeconds: number): Promise<boolean> {
     const slot = `lim:${key}`;
@@ -214,9 +292,17 @@ export class MyDurableObject extends DurableObject<Env> {
   }
   async getMessages(token: string): Promise<ChatData | null> {
     if (!(await this.authorized(token))) return null;
-    return await this.ctx.storage.get<ChatData>("chat") ?? null;
+    const chat = await this.ctx.storage.get<ChatData>("chat") ?? null;
+    return chat ? { ...chat, deferredContacts: contactsOf(chat) } : null;
   }
-  async adminGet(): Promise<ChatData | null> { return await this.ctx.storage.get<ChatData>("chat") ?? null; }
+  async adminGet(): Promise<ChatData | null> {
+    const chat = await this.ctx.storage.get<ChatData>("chat") ?? null;
+    return chat ? { ...chat, deferredContacts: contactsOf(chat) } : null;
+  }
+  async isFirstAdminReplyToWaitingVisitor(): Promise<boolean> {
+    const chat = await this.ctx.storage.get<ChatData>("chat");
+    return !!chat && !!contactsOf(chat).push && !chat.messages.some(m => m.from === "admin");
+  }
   async sendMessage(token: string | null, text: string, from: "visitor" | "admin"): Promise<ChatMessage | null> {
     if (from === "visitor" && !(await this.authorized(token ?? ""))) return null;
     const chat = await this.ctx.storage.get<ChatData>("chat");
@@ -231,6 +317,7 @@ export class MyDurableObject extends DurableObject<Env> {
   async adminDelete(): Promise<void> {
     this.broadcast({ type: "closed" });
     for (const ws of this.ctx.getWebSockets()) { try { ws.close(4000, "Chat closed"); } catch {} }
+    await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
   }
 }
@@ -258,6 +345,8 @@ export default {
     }
     const gate = await hasSession(request, "tester", e.SESSION_SECRET);
     const admin = gate && await hasSession(request, "admin", e.SESSION_SECRET);
+    // La pagina de diagnostico del navegador solo se sirve a administradores autenticados.
+    if (path === "/push-debug.html" && !admin) return reject(403, "Admin login required");
 
     if (path === "/api/test/login" && request.method === "POST") {
       if (!await registry.throttle(`gate:${ipKey}`, 12, HOUR)) return reject(429, "Too many attempts");
@@ -318,18 +407,30 @@ export default {
         return json({ ok: true });
       }
       if (path === "/api/admin/push/test" && request.method === "POST") {
+        const startedAt = Date.now();
         const result = await sendPushToAdmins(e, registry, {
           title: "Prueba del timbre virtual",
           body: "Notificación enviada desde tu panel de administración.",
-          url: "/admin.html", tag: "timbre-test-" + crypto.randomUUID(),
+          url: "/admin.html", tag: "timbre-test-" + crypto.randomUUID(), source: "test",
         });
-        return json(result);
+        const elapsedMs = Date.now() - startedAt;
+        // TEMP DEBUG (retirar en la versión final): duraciones y resultado agregado.
+        console.log("[TV_PUSH_TEST]", JSON.stringify({ pushMs: elapsedMs, ...result }));
+        const response = json({ ...result, elapsedMs });
+        // TEMP DEBUG: borrar cabeceras X-TV-* antes de la versión pública final.
+        response.headers.set("X-TV-Diagnostic", "parallel-await-stable");
+        response.headers.set("X-TV-Push-Ms", String(elapsedMs));
+        return response;
       }
       if (path === "/api/admin/chats" && request.method === "GET") {
         const ids = await registry.listChatIds();
         const chats = await Promise.all(ids.map(async id => {
           const d = await env.MY_DURABLE_OBJECT.getByName(id).adminGet();
-          return d ? { id, createdAt: d.createdAt, messageCount: d.messages.length, lastMessage: d.messages.at(-1) ?? null } : null;
+          return d ? {
+            id, createdAt: d.createdAt, messageCount: d.messages.length,
+            deferredContactModes: Object.keys(d.deferredContacts ?? {}),
+            lastMessage: d.messages.at(-1) ?? null,
+          } : null;
         }));
         return json({ chats: chats.filter(Boolean) });
       }
@@ -345,8 +446,12 @@ export default {
         const text = await bodyValue(request, "text", 2000);
         if (!text) return reject(400, "Invalid message");
         try {
+          const shouldNotify = await stub.isFirstAdminReplyToWaitingVisitor();
           const msg = await stub.sendMessage(null, text, "admin");
-          if (msg) { try { await registry.notifyChanged(); } catch { /* message persisted; live list can recover */ } }
+          if (msg) {
+            try { await registry.notifyChanged(); } catch { /* message persisted; live list can recover */ }
+            if (shouldNotify) ctx.waitUntil(sendPushToVisitor(e, stub, id).catch(err => console.warn("Visitor push error", String(err))));
+          }
           return msg ? json(msg, 201) : reject(404, "Not found");
         } catch { return reject(400, "Message limit reached"); }
       }
@@ -363,15 +468,65 @@ export default {
       if (!await registry.throttle(`new:${ipKey}`, 12, HOUR)) return reject(429, "Too many chats; try later");
       const chatId = crypto.randomUUID();
       const token = crypto.randomUUID() + crypto.randomUUID();
-      await env.MY_DURABLE_OBJECT.getByName(chatId).initialize(token);
-      await registry.registerChat(chatId);
-      // Do not delay the visitor's confirmation while contacting push services.
-      ctx.waitUntil(sendPushToAdmins(e, registry, {
+
+      // El envío push empieza en paralelo con la inicialización y registro del chat.
+      // Se espera a ambas tareas antes del HTTP 201 (variante estable probada).
+      const pushStartedAt = Date.now();
+      const pushTask = sendPushToAdmins(e, registry, {
         title: "🔔 Timbre virtual",
         body: "Hay una nueva conversación pendiente de atención.",
-        url: "/admin.html", tag: "new-chat-" + chatId,
-      }).catch(err => console.warn("Push processing failed", String(err))));
-      return json({ chatId, token }, 201);
+        url: "/admin.html", tag: "new-chat-" + chatId, source: "chat",
+      }).then(
+        result => ({ ok: true as const, result, elapsedMs: Date.now() - pushStartedAt }),
+        error => ({ ok: false as const, error: String(error), elapsedMs: Date.now() - pushStartedAt }),
+      );
+
+      const chatInitStartedAt = Date.now();
+      await env.MY_DURABLE_OBJECT.getByName(chatId).initialize(token);
+      const chatInitMs = Date.now() - chatInitStartedAt;
+      const registerStartedAt = Date.now();
+      await registry.registerChat(chatId);
+      const registerMs = Date.now() - registerStartedAt;
+      const pushReport = await pushTask;
+      // TEMP DEBUG (retirar en la versión final): no incluye tokens, cookies ni endpoints.
+      console.log("[TV_PUSH_CHAT]", JSON.stringify({
+        variant: "parallel-await", chatId, pushMs: pushReport.elapsedMs,
+        chatInitMs, registerMs, push: pushReport.ok ? pushReport.result : pushReport.error,
+      }));
+      const response = json({ chatId, token }, 201);
+      response.headers.set("X-TV-Diagnostic", "parallel-await-stable");
+      response.headers.set("X-TV-Push-Ms", String(pushReport.elapsedMs));
+      response.headers.set("X-TV-Chat-Init-Ms", String(chatInitMs));
+      response.headers.set("X-TV-Chat-Register-Ms", String(registerMs));
+      response.headers.set("X-TV-Push-Status", pushReport.ok ? "ok" : "error");
+      response.headers.set("X-TV-Push-Sent", String(pushReport.ok ? pushReport.result.sent : 0));
+      response.headers.set("X-TV-Push-Failed", String(pushReport.ok ? pushReport.result.failed : -1));
+      return response;
+    }
+    // Contacto diferido para visitantes: requieren el token exclusivo del chat.
+    if (path === "/api/visitor/push/config" && request.method === "GET") {
+      return json({ publicKey: e.VAPID_PUBLIC_KEY ?? "", waitSeconds: CONTACT_WAIT_SECONDS });
+    }
+    const contactMatch = path.match(/^\/api\/chats\/([0-9a-f-]{36})\/(contact|push-subscribe)$/);
+    if (contactMatch && request.method === "POST") {
+      const token = request.headers.get("Authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? "";
+      if (!token) return reject(401, "Unauthorized");
+      const stub = env.MY_DURABLE_OBJECT.getByName(contactMatch[1]);
+      if (contactMatch[2] === "push-subscribe") {
+        let subscription: unknown;
+        try { subscription = await request.json(); } catch { return reject(400, "Invalid subscription"); }
+        if (!isPushSubscription(subscription)) return reject(400, "Invalid subscription");
+        return await stub.saveVisitorPushSubscription(token, subscription) ? json({ ok: true }) : reject(401, "Unauthorized");
+      }
+      let data: { mode?: unknown; value?: unknown };
+      try { data = await request.json() as { mode?: unknown; value?: unknown }; }
+      catch { return reject(400, "Invalid contact option"); }
+      if (data.mode !== "push" && data.mode !== "phone" && data.mode !== "email") return reject(400, "Invalid contact option");
+      const value = typeof data.value === "string" ? data.value.trim() : undefined;
+      const result = await stub.setDeferredContact(token, data.mode, value);
+      if (result !== "ok") return reject(result === "Unauthorized" ? 401 : 400, result);
+      try { await registry.notifyChanged(); } catch { /* guardado; lista recupera al refrescar */ }
+      return json({ ok: true });
     }
     // Visitors authenticate once over HTTP, then use a 30-second single-use ticket.
     const ticketMatch = path.match(/^\/api\/chats\/([0-9a-f-]{36})\/ws-ticket$/);
@@ -398,7 +553,7 @@ export default {
       const stub = env.MY_DURABLE_OBJECT.getByName(match[1]);
       if (request.method === "GET") {
         const d = await stub.getMessages(token);
-        return d ? json(d) : reject(401, "Unauthorized");
+        return d ? json({ ...d, waitSeconds: CONTACT_WAIT_SECONDS, serverNow: new Date().toISOString() }) : reject(401, "Unauthorized");
       }
       if (request.method === "POST") {
         const text = await bodyValue(request, "text", 2000);

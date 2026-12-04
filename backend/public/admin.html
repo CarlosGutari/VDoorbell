@@ -1,5 +1,5 @@
-<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timbre · Administración</title><style>:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:740px;margin:32px auto;padding:0 16px}main{background:white;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:11px 14px;cursor:pointer}button:disabled{opacity:.45}input{padding:11px;border-radius:8px;border:1px solid #bccace;min-width:0}#key{width:100%}#chats{display:flex;flex-wrap:wrap;gap:8px;margin:15px 0}.chat{background:#e7eeee;color:#204440}.chat.active{background:#1e5552;color:white}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:12px 0}.message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}form{display:flex;gap:8px}form input{flex:1}#error{color:#aa253a;white-space:pre-wrap}.danger{background:#b33f4c}#panel{display:none}small{color:#6b8085}</style></head>
-<body><main><h1>Panel de administración</h1><p>Acceso con cookie de sesión temporal. La clave no se guarda en el navegador.</p><section id="login"><form id="loginForm"><input id="key" type="password" required autocomplete="off" placeholder="Clave de administrador"><button>Acceder</button></form></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="enablePush" type="button">Activar avisos en este dispositivo</button> <button id="testPush" type="button">Probar notificación</button> <button id="logout" class="danger">Cerrar sesión</button></p><p id="pushStatus" aria-live="polite"></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Actualización mediante WebSockets; comprobaciones de respaldo si se pierde la conexión. Aún es un entorno de pruebas.</small></div></main>
+<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timbre · Administración</title><style>:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:740px;margin:32px auto;padding:0 16px}main{background:white;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:11px 14px;cursor:pointer}button:disabled{opacity:.45}input{padding:11px;border-radius:8px;border:1px solid #bccace;min-width:0}#key{width:100%}#chats{display:flex;flex-wrap:wrap;gap:8px;margin:15px 0}.chat{background:#e7eeee;color:#204440}.chat.active{background:#1e5552;color:white}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:12px 0}.message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}form{display:flex;gap:8px}form input{flex:1}#contactDetail{background:#eef5f3;border-radius:9px;padding:12px;margin:10px 0;display:none}#contactDetail a{color:#14524b;font-weight:600}#contactDetail a.action-link{display:inline-block;margin-top:6px;padding:10px 12px;border-radius:8px;background:#1e5552;color:#fff;text-decoration:none}#error{color:#aa253a;white-space:pre-wrap}.danger{background:#b33f4c}#panel{display:none}small{color:#6b8085}</style></head>
+<body><main><h1>Panel de administración</h1><p>Acceso con cookie de sesión temporal. La clave no se guarda en el navegador.</p><section id="login"><form id="loginForm"><input id="key" type="password" required autocomplete="off" placeholder="Clave de administrador"><button>Acceder</button></form></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="enablePush" type="button">Activar avisos en este dispositivo</button> <button id="testPush" type="button">Probar notificación</button> <button id="logout" class="danger">Cerrar sesión</button></p><p id="pushStatus" aria-live="polite"></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="contactDetail"></div><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Actualización mediante WebSockets; comprobaciones de respaldo si se pierde la conexión. Aún es un entorno de pruebas.</small></div></main>
 <script>(()=>{const $=id=>document.getElementById(id);let selected=null,busy=false,authenticated=false;
 let listSocket=null, chatSocket=null, retryList=null, retryChat=null;
 let currentChatSocketId=null, listRetryCount=0, chatRetryCount=0;
@@ -25,7 +25,7 @@ function connectChatSocket(id){
   socket.onopen=()=>{chatRetryCount=0;refreshMessages().catch(showError)};
   socket.onmessage=e=>{if(selected!==id)return;try{const d=JSON.parse(e.data);
     if(d.type==='closed'){selected=null;closeChatSocket();$('chatPanel').style.display='none';refreshList().catch(showError)}
-    else if(d.type==='message')refreshMessages().catch(showError);
+    else if(d.type==='message'||d.type==='changed')refreshMessages().catch(showError);
   }catch{refreshMessages().catch(showError)}};
   socket.onclose=()=>{if(chatSocket!==socket)return;chatSocket=null;
     if(!authenticated||selected!==id)return;
@@ -35,8 +35,38 @@ async function api(url,opts={}){const res=await fetch(url,{credentials:'same-ori
 const showError=e=>{$('error').textContent=e?.message||String(e)};
 function state(isAuthenticated){authenticated=isAuthenticated;$('login').style.display=isAuthenticated?'none':'block';$('panel').style.display=isAuthenticated?'block':'none';if(!isAuthenticated){selected=null;closeChatSocket();closeListSocket();$('chatPanel').style.display='none';}else if(!listSocket){connectListSocket();}}
 function renderMessages(messages){const box=$('messages');box.replaceChildren();for(const m of messages){const el=document.createElement('div');el.className='message '+(m.from==='admin'?'admin':'');const who=document.createElement('strong');who.textContent=m.from==='admin'?'Responsable':'Visitante';const body=document.createElement('div');body.textContent=m.text;el.append(who,body);box.append(el)}box.scrollTop=box.scrollHeight;}
-async function refreshList(){if(!authenticated)return;const d=await api('/api/admin/chats');const box=$('chats');box.replaceChildren();for(const c of d.chats){const btn=document.createElement('button');btn.className='chat'+(selected===c.id?' active':'');btn.textContent=`${c.id.slice(0,8)}… (${c.messageCount})`;btn.onclick=async()=>{selected=c.id;$('selected').textContent=`Chat ${selected}`;$('chatPanel').style.display='block';connectChatSocket(selected);await refreshList();await refreshMessages()};box.append(btn)}if(selected&&!d.chats.some(c=>c.id===selected)){selected=null;closeChatSocket();$('chatPanel').style.display='none'}}
-async function refreshMessages(){if(!selected)return;const d=await api(`/api/admin/chats/${selected}`);renderMessages(d.messages)};
+async function refreshList(){if(!authenticated)return;const d=await api('/api/admin/chats');const box=$('chats');box.replaceChildren();for(const c of d.chats){const btn=document.createElement('button');btn.className='chat'+(selected===c.id?' active':'');btn.textContent=`${c.id.slice(0,8)}… (${c.messageCount})${c.deferredContactModes?.length?' · contacto pendiente':''}`;btn.onclick=async()=>{selected=c.id;$('selected').textContent=`Chat ${selected}`;$('chatPanel').style.display='block';connectChatSocket(selected);await refreshList();await refreshMessages()};box.append(btn)}if(selected&&!d.chats.some(c=>c.id===selected)){selected=null;closeChatSocket();$('chatPanel').style.display='none'}}
+async function refreshMessages(){if(!selected)return;const id=selected;const d=await api(`/api/admin/chats/${id}`);if(id!==selected)return;renderMessages(d.messages);renderContacts(d.deferredContacts||{})};
+function renderContacts(contacts){
+ const el=$('contactDetail');el.replaceChildren();
+ const modes=['push','phone','email'].filter(m=>contacts[m]);
+ el.style.display=modes.length?'block':'none';if(!modes.length)return;
+ const head=document.createElement('strong');head.textContent='Contacto diferido (puede incluir varias opciones):';el.append(head);
+ for(const mode of modes){
+   const contact=contacts[mode];const row=document.createElement('div');row.style.marginTop='9px';
+   const labels={push:'🔔 Web Push activado',phone:'📞 Teléfono',email:'✉️ Correo'};
+   const label=document.createElement('div');label.textContent=labels[mode];row.append(label);
+   if(contact.value){
+     const value=document.createElement('div');value.textContent=contact.value;row.append(value);
+     const a=document.createElement('a');a.className='action-link';
+     if(mode==='phone'){
+       const number=contact.value.replace(/[^+0-9]/g,'');
+       // #31# solicita ocultar el ID en llamadas individuales; depende del operador y marcador.
+       a.href='tel:%2331%23'+encodeURIComponent(number);
+       a.textContent='📞 Llamar con número oculto (#31#)';
+       a.title='Comprueba que el operador confirme la ocultación; no es una garantía de anonimato';
+     }else if(mode==='email'){
+       a.href='mailto:'+encodeURIComponent(contact.value);
+       a.textContent='✉️ Redactar correo';
+     }
+     row.append(a);
+   }
+   el.append(row);
+ }
+ const note=document.createElement('small');
+ note.textContent='La llamada con #31# solicita ocultar el número. Verifica su funcionamiento con tu operador.';
+ if(contacts.phone)el.append(note);
+}
 $('loginForm').onsubmit=async ev=>{ev.preventDefault();try{await api('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('key').value})});$('key').value='';$('error').textContent='';state(true);await refreshList()}catch(e){showError(e)}};
 
 function vapidBytes(value){const padded=value+'='.repeat((4-value.length%4)%4);const bytes=atob(padded.replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(bytes,c=>c.charCodeAt(0))}
