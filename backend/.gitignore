@@ -165,3 +165,7 @@ dist
 .env*
 !.env.example
 .wrangler/
+
+
+# Credenciales y códigos de acceso
+accesos/

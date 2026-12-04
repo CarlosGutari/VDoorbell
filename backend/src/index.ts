@@ -4,6 +4,11 @@ import * as webpush from "web-push";
 type AppEnv = Env & {
   ADMIN_API_KEY?: string;
   TEST_ACCESS_KEY?: string;
+  NFC_ACCESS_TOKEN?: string;
+  QR_ACCESS_TOKEN?: string;
+  VISITOR_WEB_KEY?: string;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
   SESSION_SECRET?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
@@ -30,7 +35,7 @@ function contactsOf(chat: ChatData): DeferredContacts {
     all[chat.deferredContact.mode] = chat.deferredContact;
   return all;
 }
-type SessionRole = "tester" | "admin";
+type SessionRole = "tester" | "admin" | "visitor";
 type SocketRole = "visitor" | "admin" | "registry";
 type PushSubscriptionData = {
   endpoint: string;
@@ -123,11 +128,13 @@ async function sign(payload: string, secret: string): Promise<string> {
   return b64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload))));
 }
 async function session(role: SessionRole, secret: string): Promise<string> {
-  const raw = b64url(new TextEncoder().encode(JSON.stringify({ r: role, exp: Math.floor(Date.now() / 1000) + 12 * HOUR })));
+  // El acceso visitante dura 30 días para recuperar un chat tras recibir Web Push.
+  const ttl = role === "visitor" ? 30 * 24 * HOUR : 12 * HOUR;
+  const raw = b64url(new TextEncoder().encode(JSON.stringify({ r: role, exp: Math.floor(Date.now() / 1000) + ttl })));
   return `${raw}.${await sign(raw, secret)}`;
 }
 async function hasSession(request: Request, role: SessionRole, secret: string): Promise<boolean> {
-  const token = getCookie(request, role === "admin" ? "tv_admin" : "tv_gate");
+  const token = getCookie(request, role === "admin" ? "tv_admin" : role === "visitor" ? "tv_visitor" : "tv_gate");
   const parts = token.split(".");
   if (parts.length !== 2 || parts[0].length > 512 || !/^[A-Za-z0-9_-]+$/.test(parts[0])) return false;
   try {
@@ -138,7 +145,10 @@ async function hasSession(request: Request, role: SessionRole, secret: string): 
 }
 function setSessionCookie(url: URL, name: string, value: string): string {
   const secure = url.protocol === "https:" ? "; Secure" : "";
-  return `${name}=${value}; Path=/; Max-Age=${12 * HOUR}; HttpOnly; SameSite=Strict${secure}`;
+  const ttl = name === "tv_visitor" ? 30 * 24 * HOUR : 12 * HOUR;
+  // Lax permite acceder tras escanear un QR/NFC desde otra aplicación.
+  const sameSite = name === "tv_visitor" ? "Lax" : "Strict";
+  return `${name}=${value}; Path=/; Max-Age=${ttl}; HttpOnly; SameSite=${sameSite}${secure}`;
 }
 function expiredCookie(url: URL, name: string): string {
   return `${name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict${url.protocol === "https:" ? "; Secure" : ""}`;
@@ -151,6 +161,32 @@ async function bodyValue(request: Request, field: string, max = 2200): Promise<s
     const v = obj && typeof obj[field] === "string" ? obj[field].trim() : "";
     return v.length > 0 && v.length <= max ? v : null;
   } catch { return null; }
+}
+
+// Turnstile se verifica siempre en servidor, nunca se confía en el widget del cliente.
+// Las claves de prueba oficiales solo se admiten en localhost para evitar un bypass en producción.
+async function verifyTurnstile(token: string, env: AppEnv, url: URL, ip: string): Promise<boolean> {
+  if (!env.TURNSTILE_SECRET_KEY || !token || token.length > 2048) return false;
+  const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  const isTestSecret = env.TURNSTILE_SECRET_KEY === "1x0000000000000000000000000000000AA";
+  if (isTestSecret && !isLocal) return false;
+  try {
+    const form = new URLSearchParams({ secret: env.TURNSTILE_SECRET_KEY, response: token });
+    if (ip !== "local") form.set("remoteip", ip);
+    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return false;
+    const check = await res.json() as { success?: boolean; hostname?: string; action?: string };
+    if (!check.success) return false;
+    if (isTestSecret && isLocal) return true;
+    return check.hostname === url.hostname && check.action === "create_chat";
+  } catch (error) {
+    console.warn("Turnstile Siteverify error", String(error));
+    return false;
+  }
 }
 
 export class MyDurableObject extends DurableObject<Env> {
@@ -344,10 +380,42 @@ export default {
       return new Response(asset.body, { status: asset.status, headers });
     }
     const gate = await hasSession(request, "tester", e.SESSION_SECRET);
+    const visitor = await hasSession(request, "visitor", e.SESSION_SECRET);
     const admin = gate && await hasSession(request, "admin", e.SESSION_SECRET);
-    // La pagina de diagnostico del navegador solo se sirve a administradores autenticados.
-    if (path === "/push-debug.html" && !admin) return reject(403, "Admin login required");
+    const visitorAllowed = visitor || gate; // Compatibilidad temporal con TEST_ACCESS_KEY.
 
+    // La ruta NFC/QR contiene un secreto compartido. Tras validarlo se elimina
+    // inmediatamente de la barra de direcciones mediante redirección.
+    const entry = path.match(/^\/entrada\/(nfc|qr)\/([0-9a-f]{48})$/);
+    if (entry && request.method === "GET") {
+      const validSecret = entry[1] === "nfc" ? e.NFC_ACCESS_TOKEN : e.QR_ACCESS_TOKEN;
+      if (!validSecret || !await matches(entry[2], validSecret)) return reject(404, "Acceso no disponible");
+      return new Response(null, { status: 303, headers: {
+        Location: `${url.origin}/index.html`,
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "Set-Cookie": setSessionCookie(url, "tv_visitor", await session("visitor", e.SESSION_SECRET)),
+      } });
+    }
+
+    // Acceso remoto del visitante, separado de las claves de prueba y de administración.
+    if (path === "/api/visitor/login" && request.method === "POST") {
+      if (!e.VISITOR_WEB_KEY) return reject(503, "Clave web no configurada");
+      if (!await registry.throttle(`visitor-login:${ipKey}`, 8, HOUR)) return reject(429, "Demasiados intentos");
+      const key = await bodyValue(request, "key", 512);
+      if (!key || !await matches(key, e.VISITOR_WEB_KEY)) return reject(401, "Clave de visitante incorrecta");
+      const response = json({ ok: true });
+      response.headers.append("Set-Cookie", setSessionCookie(url, "tv_visitor", await session("visitor", e.SESSION_SECRET)));
+      return response;
+    }
+    if (path === "/api/visitor/access/status" && request.method === "GET") {
+      return json({ authenticated: visitorAllowed });
+    }
+    if (path === "/acceso.html" && request.method === "GET") {
+      return visitorAllowed ? Response.redirect(`${url.origin}/index.html`, 302) : e.ASSETS.fetch(request);
+    }
+
+    // Se mantiene la puerta de pruebas para el administrador durante la migración.
     if (path === "/api/test/login" && request.method === "POST") {
       if (!await registry.throttle(`gate:${ipKey}`, 12, HOUR)) return reject(429, "Too many attempts");
       const code = await bodyValue(request, "code", 512);
@@ -357,14 +425,13 @@ export default {
       return response;
     }
     if (path === "/api/test/status") return json({ authenticated: gate });
-    if (!gate) {
-      if (path === "/login.html" || path === "/") {
-        return e.ASSETS.fetch(new Request(new URL("/login.html", url), request));
-      }
-      if (path.startsWith("/api/")) return reject(401, "Test access required");
-      return Response.redirect(`${url.origin}/login.html`, 302);
+    if (path === "/login.html" && request.method === "GET") return e.ASSETS.fetch(request);
+    if (path === "/admin.html" && !gate) return Response.redirect(`${url.origin}/login.html?next=admin`, 302);
+    if (path === "/push-debug.html" && !admin) return reject(403, "Admin login required");
+    if (path === "/" && request.method === "GET") {
+      return Response.redirect(`${url.origin}/${visitorAllowed ? "index.html" : "acceso.html"}`, 302);
     }
-    if (path === "/login.html" || path === "/") return Response.redirect(`${url.origin}/index.html`, 302);
+    if (path === "/index.html" && !visitorAllowed) return Response.redirect(`${url.origin}/acceso.html`, 302);
 
     if (path === "/api/admin/login" && request.method === "POST") {
       if (!await registry.throttle(`admin:${ipKey}`, 8, HOUR)) return reject(429, "Too many attempts");
@@ -464,8 +531,23 @@ export default {
       return reject(405, "Method not allowed");
     }
 
+    // A partir de aquí, todo endpoint del visitante exige sesión de entrada.
+    if (!visitorAllowed) {
+      if (path.startsWith("/api/")) return reject(401, "Acceso de visitante requerido");
+      return Response.redirect(`${url.origin}/acceso.html`, 302);
+    }
+    if (path === "/api/visitor/turnstile-config" && request.method === "GET") {
+      if (!e.TURNSTILE_SITE_KEY || !e.TURNSTILE_SECRET_KEY)
+        return reject(503, "Turnstile no está configurado");
+      return json({ sitekey: e.TURNSTILE_SITE_KEY });
+    }
     if (path === "/api/chats" && request.method === "POST") {
-      if (!await registry.throttle(`new:${ipKey}`, 12, HOUR)) return reject(429, "Too many chats; try later");
+      // Proteger incluso llamadas directas a la API, no solo el botón HTML.
+      if (!await registry.throttle(`new:${ipKey}`, 12, HOUR)) return reject(429, "Demasiadas conversaciones; inténtalo más tarde");
+      if (!await registry.throttle(`new-short:${ipKey}`, 6, 10 * 60)) return reject(429, "Demasiadas conversaciones seguidas");
+      const challengeToken = await bodyValue(request, "turnstileToken", 2048);
+      if (!challengeToken || !await verifyTurnstile(challengeToken, e, url, ip))
+        return reject(403, "Verificación antibots no superada. Reintenta");
       const chatId = crypto.randomUUID();
       const token = crypto.randomUUID() + crypto.randomUUID();
 
@@ -509,6 +591,7 @@ export default {
     }
     const contactMatch = path.match(/^\/api\/chats\/([0-9a-f-]{36})\/(contact|push-subscribe)$/);
     if (contactMatch && request.method === "POST") {
+      if (!await registry.throttle(`contact:${contactMatch[1]}`, 12, HOUR)) return reject(429, "Demasiadas actualizaciones de contacto");
       const token = request.headers.get("Authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? "";
       if (!token) return reject(401, "Unauthorized");
       const stub = env.MY_DURABLE_OBJECT.getByName(contactMatch[1]);
@@ -531,6 +614,7 @@ export default {
     // Visitors authenticate once over HTTP, then use a 30-second single-use ticket.
     const ticketMatch = path.match(/^\/api\/chats\/([0-9a-f-]{36})\/ws-ticket$/);
     if (ticketMatch && request.method === "POST") {
+      if (!await registry.throttle(`ws:${ticketMatch[1]}`, 60, 60)) return reject(429, "Demasiadas reconexiones");
       const token = request.headers.get("Authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? "";
       if (!token) return reject(401, "Unauthorized");
       const ticket = await env.MY_DURABLE_OBJECT.getByName(ticketMatch[1]).issueTicket(token);
@@ -558,6 +642,7 @@ export default {
       if (request.method === "POST") {
         const text = await bodyValue(request, "text", 2000);
         if (!text) return reject(400, "Invalid message");
+        if (!await registry.throttle(`msg:${match[1]}`, 20, 60)) return reject(429, "Demasiados mensajes en un minuto");
         try {
           const msg = await stub.sendMessage(token, text, "visitor");
           if (msg) { try { await registry.notifyChanged(); } catch { /* message persisted; live list can recover */ } }
