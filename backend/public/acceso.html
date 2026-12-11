@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Acceso web · Timbre virtual</title>
+<style>body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#f4f7f7;color:#172f2e;display:grid;place-items:center;min-height:90vh;margin:0;padding:16px}main{background:white;box-shadow:0 4px 18px #0001;border-radius:16px;padding:26px;max-width:430px;width:100%;box-sizing:border-box}input,button{box-sizing:border-box;width:100%;font:inherit;padding:12px;border-radius:8px;margin-top:12px}input{border:1px solid #b7c9c7}button{background:#1e5552;color:white;border:0;cursor:pointer}p{line-height:1.55}small{color:#607879}#err{color:#a12c36}</style>
+</head><body><main><h1>🔔 Timbre virtual</h1><p>Si estás ante la puerta, escanea el QR o acerca tu móvil al NFC: entrarás sin contraseña.</p><p><strong>Acceso desde la web:</strong> introduce la clave de visitante facilitada por el laboratorio.</p>
+<form id="form"><input id="key" type="password" required autocomplete="off" placeholder="Clave de visitante" maxlength="512"><button id="submit">Entrar al timbre</button></form><p id="err" role="alert"></p><hr><small>Acceso administrativo: <a href="/admin.html">entrar al panel</a></small></main>
+<script>
+document.getElementById('form').onsubmit=async ev=>{
+ ev.preventDefault();const err=document.getElementById('err'),btn=document.getElementById('submit');err.textContent='';btn.disabled=true;
+ try{const res=await fetch('/api/visitor/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:document.getElementById('key').value})});const d=await res.json();if(!res.ok)throw Error(d.error||'No se pudo entrar');location.replace('/index.html')}
+ catch(e){err.textContent=e.message||String(e);btn.disabled=false;}
+};
+</script></body></html>

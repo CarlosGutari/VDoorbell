@@ -3,7 +3,6 @@ import * as webpush from "web-push";
 
 type AppEnv = Env & {
   ADMIN_API_KEY?: string;
-  TEST_ACCESS_KEY?: string;
   NFC_ACCESS_TOKEN?: string;
   QR_ACCESS_TOKEN?: string;
   VISITOR_WEB_KEY?: string;
@@ -35,7 +34,7 @@ function contactsOf(chat: ChatData): DeferredContacts {
     all[chat.deferredContact.mode] = chat.deferredContact;
   return all;
 }
-type SessionRole = "tester" | "admin" | "visitor";
+type SessionRole = "admin" | "visitor";
 type SocketRole = "visitor" | "admin" | "registry";
 type PushSubscriptionData = {
   endpoint: string;
@@ -134,7 +133,7 @@ async function session(role: SessionRole, secret: string): Promise<string> {
   return `${raw}.${await sign(raw, secret)}`;
 }
 async function hasSession(request: Request, role: SessionRole, secret: string): Promise<boolean> {
-  const token = getCookie(request, role === "admin" ? "tv_admin" : role === "visitor" ? "tv_visitor" : "tv_gate");
+  const token = getCookie(request, role === "admin" ? "tv_admin" : "tv_visitor");
   const parts = token.split(".");
   if (parts.length !== 2 || parts[0].length > 512 || !/^[A-Za-z0-9_-]+$/.test(parts[0])) return false;
   try {
@@ -165,7 +164,7 @@ async function bodyValue(request: Request, field: string, max = 2200): Promise<s
 
 // Turnstile se verifica siempre en servidor, nunca se confía en el widget del cliente.
 // Las claves de prueba oficiales solo se admiten en localhost para evitar un bypass en producción.
-async function verifyTurnstile(token: string, env: AppEnv, url: URL, ip: string): Promise<boolean> {
+async function verifyTurnstile(token: string, env: AppEnv, url: URL, ip: string, expectedAction: "create_chat" | "admin_login" = "create_chat"): Promise<boolean> {
   if (!env.TURNSTILE_SECRET_KEY || !token || token.length > 2048) return false;
   const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
   const isTestSecret = env.TURNSTILE_SECRET_KEY === "1x0000000000000000000000000000000AA";
@@ -182,7 +181,7 @@ async function verifyTurnstile(token: string, env: AppEnv, url: URL, ip: string)
     const check = await res.json() as { success?: boolean; hostname?: string; action?: string };
     if (!check.success) return false;
     if (isTestSecret && isLocal) return true;
-    return check.hostname === url.hostname && check.action === "create_chat";
+    return check.hostname === url.hostname && check.action === expectedAction;
   } catch (error) {
     console.warn("Turnstile Siteverify error", String(error));
     return false;
@@ -363,12 +362,14 @@ export default {
     const e = env as AppEnv;
     const url = new URL(request.url);
     const path = url.pathname;
-    if (!e.ADMIN_API_KEY || !e.TEST_ACCESS_KEY || !e.SESSION_SECRET || e.SESSION_SECRET.length < 32)
+    if (!e.ADMIN_API_KEY || !e.SESSION_SECRET || e.SESSION_SECRET.length < 32)
       return reject(503, "Server secrets not configured");
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      const origin = request.headers.get("Origin");
-      if (origin && origin !== url.origin) return reject(403, "Origin not allowed");
-    }
+    // Mismo origen para cambios de estado y WebSockets. Las conexiones WebSocket
+    // también usan GET, por lo que su Origin se comprueba por separado.
+    const origin = request.headers.get("Origin");
+    if (origin && origin !== url.origin) return reject(403, "Origin not allowed");
+    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket" && origin !== url.origin)
+      return reject(403, "WebSocket origin required");
     const registry = env.MY_DURABLE_OBJECT.getByName("__registry__");
     const ip = request.headers.get("CF-Connecting-IP") ?? "local";
     // Hash for short-term quotas; avoid storing raw IP addresses.
@@ -379,10 +380,27 @@ export default {
       headers.set("Cache-Control", "no-cache");
       return new Response(asset.body, { status: asset.status, headers });
     }
-    const gate = await hasSession(request, "tester", e.SESSION_SECRET);
-    const visitor = await hasSession(request, "visitor", e.SESSION_SECRET);
-    const admin = gate && await hasSession(request, "admin", e.SESSION_SECRET);
-    const visitorAllowed = visitor || gate; // Compatibilidad temporal con TEST_ACCESS_KEY.
+    // PWA administrador: estos archivos son metadatos e iconos públicos,
+    // NO son API ni contienen datos de usuarios. Deben servirse incluso
+    // cuando el navegador solo tiene sesión administrativa o ninguna sesión.
+    // Si llegan a la comprobación de visitorAllowed, Chrome recibe acceso.html
+    // en lugar del JSON y rechaza el manifiesto con "Syntax error".
+    if (request.method === "GET" || request.method === "HEAD") {
+      const pwaManifest = path === "/manifest-admin.webmanifest";
+      const pwaIcon = /^\/icons\/timbre-admin-(?:192|512|maskable-512)\.png$/.test(path);
+      if (pwaManifest || pwaIcon) {
+        const asset = await e.ASSETS.fetch(request);
+        if (!pwaManifest || !asset.ok) return asset;
+        const headers = new Headers(asset.headers);
+        headers.set("Content-Type", "application/manifest+json; charset=utf-8");
+        headers.set("Cache-Control", "no-cache");
+        return new Response(request.method === "HEAD" ? null : asset.body, { status: asset.status, headers });
+      }
+    }
+    const visitorAllowed = await hasSession(request, "visitor", e.SESSION_SECRET);
+    const admin = await hasSession(request, "admin", e.SESSION_SECRET);
+    // La vieja cookie tv_gate deja de conceder acceso sin requerir cambios
+    // ni rotaciones de SESSION_SECRET (no se pierden las sesiones QR/NFC).
 
     // La ruta NFC/QR contiene un secreto compartido. Tras validarlo se elimina
     // inmediatamente de la barra de direcciones mediante redirección.
@@ -415,28 +433,49 @@ export default {
       return visitorAllowed ? Response.redirect(`${url.origin}/index.html`, 302) : e.ASSETS.fetch(request);
     }
 
-    // Se mantiene la puerta de pruebas para el administrador durante la migración.
-    if (path === "/api/test/login" && request.method === "POST") {
-      if (!await registry.throttle(`gate:${ipKey}`, 12, HOUR)) return reject(429, "Too many attempts");
-      const code = await bodyValue(request, "code", 512);
-      if (!code || !await matches(code, e.TEST_ACCESS_KEY)) return reject(401, "Invalid test code");
-      const response = json({ ok: true });
-      response.headers.append("Set-Cookie", setSessionCookie(url, "tv_gate", await session("tester", e.SESSION_SECRET)));
-      return response;
+    // La antigua /login.html se conserva como redirección de marcadores.
+    // Ya no existen /api/test/login ni /api/test/status.
+    if (path === "/login.html" && (request.method === "GET" || request.method === "HEAD"))
+      return Response.redirect(`${url.origin}/admin.html`, 302);
+    // El formulario de admin.html es público; las API y WS de admin requieren
+    // la cookie tv_admin válida. El HTML no contiene secretos.
+    if (path === "/admin.html" && request.method === "GET") {
+      const asset = await e.ASSETS.fetch(request);
+      const headers = new Headers(asset.headers);
+      headers.set("Cache-Control", "no-store");
+      headers.set("Referrer-Policy", "no-referrer");
+      return new Response(asset.body, { status: asset.status, headers });
     }
-    if (path === "/api/test/status") return json({ authenticated: gate });
-    if (path === "/login.html" && request.method === "GET") return e.ASSETS.fetch(request);
-    if (path === "/admin.html" && !gate) return Response.redirect(`${url.origin}/login.html?next=admin`, 302);
     if (path === "/push-debug.html" && !admin) return reject(403, "Admin login required");
     if (path === "/" && request.method === "GET") {
       return Response.redirect(`${url.origin}/${visitorAllowed ? "index.html" : "acceso.html"}`, 302);
     }
     if (path === "/index.html" && !visitorAllowed) return Response.redirect(`${url.origin}/acceso.html`, 302);
 
+    // El widget Turnstile de login es público, pero el token se valida
+    // obligatoriamente en el Worker antes de comprobar ADMIN_API_KEY.
+    if (path === "/api/admin/turnstile-config" && request.method === "GET") {
+      if (!e.TURNSTILE_SITE_KEY || !e.TURNSTILE_SECRET_KEY)
+        return reject(503, "Turnstile no está configurado");
+      return json({ sitekey: e.TURNSTILE_SITE_KEY });
+    }
     if (path === "/api/admin/login" && request.method === "POST") {
-      if (!await registry.throttle(`admin:${ipKey}`, 8, HOUR)) return reject(429, "Too many attempts");
-      const key = await bodyValue(request, "key", 512);
-      if (!key || !await matches(key, e.ADMIN_API_KEY)) return reject(401, "Invalid admin key");
+      if (!await registry.throttle(`admin:${ipKey}`, 8, HOUR)) return reject(429, "Demasiados intentos de acceso");
+      if (request.headers.get("Content-Type")?.toLowerCase().split(";")[0] !== "application/json")
+        return reject(400, "Se requiere JSON");
+      if (Number(request.headers.get("Content-Length") || 0) > 4096)
+        return reject(413, "Petición demasiado grande");
+      let body: Record<string, unknown>;
+      try { body = await request.json() as Record<string, unknown>; }
+      catch { return reject(400, "Petición no válida"); }
+      if (!body || typeof body !== "object") return reject(400, "Petición no válida");
+      const key = typeof body.key === "string" ? body.key.trim() : "";
+      const turnstileToken = typeof body.turnstileToken === "string" ? body.turnstileToken : "";
+      if (key.length === 0 || key.length > 512 || turnstileToken.length === 0 || turnstileToken.length > 2048)
+        return reject(400, "Credenciales o verificación no válidas");
+      if (!await verifyTurnstile(turnstileToken, e, url, ip, "admin_login"))
+        return reject(403, "No se superó la verificación antibots");
+      if (!await matches(key, e.ADMIN_API_KEY)) return reject(401, "Contraseña de administrador incorrecta");
       const response = json({ ok: true });
       response.headers.append("Set-Cookie", setSessionCookie(url, "tv_admin", await session("admin", e.SESSION_SECRET)));
       return response;
@@ -474,6 +513,11 @@ export default {
         return json({ ok: true });
       }
       if (path === "/api/admin/push/test" && request.method === "POST") {
+        // Ni siquiera una sesión de administrador puede disparar avisos ilimitados.
+        if (!await registry.throttle("admin-push-test-global", 6, 60))
+          return reject(429, "Demasiadas notificaciones de prueba");
+        if (!await registry.throttle("admin-push-test-hour", 40, HOUR))
+          return reject(429, "Límite horario de pruebas alcanzado");
         const startedAt = Date.now();
         const result = await sendPushToAdmins(e, registry, {
           title: "Prueba del timbre virtual",
@@ -548,6 +592,12 @@ export default {
       const challengeToken = await bodyValue(request, "turnstileToken", 2048);
       if (!challengeToken || !await verifyTurnstile(challengeToken, e, url, ip))
         return reject(403, "Verificación antibots no superada. Reintenta");
+      // Cuota global adicional: impide que una red de bots distribuida por
+      // diferentes IPs genere avisos ilimitados aun pasando Turnstile.
+      if (!await registry.throttle("chat-global-short", 15, 60))
+        return reject(429, "Timbre temporalmente ocupado. Inténtalo más tarde");
+      if (!await registry.throttle("chat-global-hour", 80, HOUR))
+        return reject(429, "Límite de conversaciones alcanzado. Inténtalo más tarde");
       const chatId = crypto.randomUUID();
       const token = crypto.randomUUID() + crypto.randomUUID();
 

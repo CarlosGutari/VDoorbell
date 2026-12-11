@@ -1,4 +1,4 @@
-/* Timbre Virtual - Web Push. El registro IndexedDB es TEMPORAL para diagnostico; retirarlo antes de publicar la version final. */
+/* Timbre Virtual - Web Push con diagnostico local temporal. */
 /* No guarda texto, claves ni endpoints push: solo tiempos y categoria del aviso. */
 const TV_DIAG_VERSION = 'push-audit-1';
 const TV_DB_NAME = 'tv-push-audit-v1';
@@ -86,4 +86,15 @@ self.addEventListener('notificationclick', event => {
     }
     return clients.openWindow(url);
   })());
+});
+
+// PWA administrador: atencion de navegaciones sin cache offline.
+// Esta ruta sigue solicitandose SIEMPRE al servidor (autenticacion y chats en vivo).
+// El manejador fetch permite que Chrome detecte un service worker capaz de
+// controlar la pagina, sin modificar push, notificaciones ni otras rutas.
+self.addEventListener('fetch', event => {
+  if (event.request.mode !== 'navigate') return;
+  const target = new URL(event.request.url);
+  if (target.origin !== self.location.origin || target.pathname !== '/admin.html') return;
+  event.respondWith(fetch(event.request));
 });

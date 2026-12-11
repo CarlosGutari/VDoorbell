@@ -1,0 +1,32 @@
+{
+  "id": "/pwa/timbre-admin",
+  "name": "Timbre Virtual - Administracion",
+  "short_name": "Timbre Admin",
+  "description": "Panel de administracion de Timbre Virtual para atender conversaciones y recibir avisos.",
+  "start_url": "/admin.html",
+  "scope": "/admin.html",
+  "display": "standalone",
+  "background_color": "#f5f7f7",
+  "theme_color": "#1e5552",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "/icons/timbre-admin-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/timbre-admin-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/timbre-admin-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

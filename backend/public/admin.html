@@ -1,5 +1,14 @@
-<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timbre · Administración</title><style>:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:740px;margin:32px auto;padding:0 16px}main{background:white;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:11px 14px;cursor:pointer}button:disabled{opacity:.45}input{padding:11px;border-radius:8px;border:1px solid #bccace;min-width:0}#key{width:100%}#chats{display:flex;flex-wrap:wrap;gap:8px;margin:15px 0}.chat{background:#e7eeee;color:#204440}.chat.active{background:#1e5552;color:white}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:12px 0}.message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}form{display:flex;gap:8px}form input{flex:1}#contactDetail{background:#eef5f3;border-radius:9px;padding:12px;margin:10px 0;display:none}#contactDetail a{color:#14524b;font-weight:600}#contactDetail a.action-link{display:inline-block;margin-top:6px;padding:10px 12px;border-radius:8px;background:#1e5552;color:#fff;text-decoration:none}#error{color:#aa253a;white-space:pre-wrap}.danger{background:#b33f4c}#panel{display:none}small{color:#6b8085}</style></head>
-<body><main><h1>Panel de administración</h1><p>Acceso con cookie de sesión temporal. La clave no se guarda en el navegador.</p><section id="login"><form id="loginForm"><input id="key" type="password" required autocomplete="off" placeholder="Clave de administrador"><button>Acceder</button></form></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="enablePush" type="button">Activar avisos en este dispositivo</button> <button id="testPush" type="button">Probar notificación</button> <button id="logout" class="danger">Cerrar sesión</button></p><p id="pushStatus" aria-live="polite"></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="contactDetail"></div><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Actualización mediante WebSockets; comprobaciones de respaldo si se pierde la conexión. Aún es un entorno de pruebas.</small></div></main>
+<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timbre · Administración</title>
+<link rel="manifest" href="/manifest-admin.webmanifest">
+<meta name="theme-color" content="#1e5552">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Timbre Admin">
+<link rel="apple-touch-icon" href="/icons/timbre-admin-192.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/timbre-admin-192.png">
+<style>:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#162b30;background:#f5f7f7}*{box-sizing:border-box}body{max-width:740px;margin:32px auto;padding:0 16px}main{background:white;border:1px solid #d9e1e3;border-radius:18px;padding:24px}h1{margin:0 0 8px}p{color:#50636b}button,input{font:inherit}button{border:0;border-radius:9px;background:#1e5552;color:#fff;padding:11px 14px;cursor:pointer}button:disabled{opacity:.45}input{padding:11px;border-radius:8px;border:1px solid #bccace;min-width:0}#key{width:100%}#chats{display:flex;flex-wrap:wrap;gap:8px;margin:15px 0}.chat{background:#e7eeee;color:#204440}.chat.active{background:#1e5552;color:white}#messages{background:#f5f8f8;min-height:180px;max-height:340px;overflow:auto;border-radius:10px;padding:10px;margin:12px 0}.message{margin:9px 0;padding:10px;background:#fff;border-radius:9px}.admin{background:#dcedeb;margin-left:16%}form{display:flex;gap:8px}form input{flex:1}#contactDetail{background:#eef5f3;border-radius:9px;padding:12px;margin:10px 0;display:none}#contactDetail a{color:#14524b;font-weight:600}#contactDetail a.action-link{display:inline-block;margin-top:6px;padding:10px 12px;border-radius:8px;background:#1e5552;color:#fff;text-decoration:none}#error{color:#aa253a;white-space:pre-wrap}.danger{background:#b33f4c}#panel{display:none}small{color:#6b8085}</style></head>
+<body><main><h1>Panel de administración</h1><p>Introduce tu contraseña de administrador. La sesión utiliza una cookie segura y la contraseña no se guarda en la aplicación.</p><section id="login"><form id="loginForm"><input id="key" type="password" required maxlength="512" autocomplete="current-password" placeholder="Contraseña de administrador"><button id="adminLoginButton" disabled>Verificando…</button></form><div id="adminTurnstile" aria-label="Verificación antibots del acceso administrativo" style="margin-top:12px"></div><small id="loginHelp" role="status">Cargando protección antibots…</small></section><p id="error" role="alert"></p><div id="panel"><p><button id="refreshChats">Actualizar lista</button> <button id="enablePush" type="button">Activar avisos en este dispositivo</button> <button id="testPush" type="button">Probar notificación</button> <button id="logout" class="danger">Cerrar sesión</button></p><p id="pushStatus" aria-live="polite"></p>
+<p id="pwaInstall" style="font-size:.9rem"><button type="button" id="installPwa" hidden>Instalar panel en este dispositivo</button> <small id="installHint" role="status">Puedes instalar el panel desde el menú del navegador.</small></p><h2>Conversaciones</h2><div id="chats"></div><section id="chatPanel" style="display:none"><p id="selected"></p><div id="contactDetail"></div><div id="messages" aria-live="polite"></div><form id="sendForm"><input id="text" maxlength="2000" placeholder="Respuesta del responsable" required autocomplete="off"><button>Enviar</button></form><p><button id="delete" class="danger">Eliminar chat seleccionado</button></p></section><small>Actualización mediante WebSockets; comprobaciones de respaldo si se pierde la conexión. </small></div></main>
 <script>(()=>{const $=id=>document.getElementById(id);let selected=null,busy=false,authenticated=false;
 let listSocket=null, chatSocket=null, retryList=null, retryChat=null;
 let currentChatSocketId=null, listRetryCount=0, chatRetryCount=0;
@@ -33,7 +42,7 @@ function connectChatSocket(id){
 }
 async function api(url,opts={}){const res=await fetch(url,{credentials:'same-origin',...opts});let data;try{data=await res.json()}catch{throw Error('Respuesta no válida')};if(!res.ok){const err=new Error(data.error||`HTTP ${res.status}`);err.status=res.status;throw err;}return data;}
 const showError=e=>{$('error').textContent=e?.message||String(e)};
-function state(isAuthenticated){authenticated=isAuthenticated;$('login').style.display=isAuthenticated?'none':'block';$('panel').style.display=isAuthenticated?'block':'none';if(!isAuthenticated){selected=null;closeChatSocket();closeListSocket();$('chatPanel').style.display='none';}else if(!listSocket){connectListSocket();}}
+function state(isAuthenticated){authenticated=isAuthenticated;$('login').style.display=isAuthenticated?'none':'block';$('panel').style.display=isAuthenticated?'block':'none';if(!isAuthenticated){selected=null;closeChatSocket();closeListSocket();$('chatPanel').style.display='none';setupAdminChallenge().catch(showError);}else if(!listSocket){connectListSocket();}}
 function renderMessages(messages){const box=$('messages');box.replaceChildren();for(const m of messages){const el=document.createElement('div');el.className='message '+(m.from==='admin'?'admin':'');const who=document.createElement('strong');who.textContent=m.from==='admin'?'Responsable':'Visitante';const body=document.createElement('div');body.textContent=m.text;el.append(who,body);box.append(el)}box.scrollTop=box.scrollHeight;}
 async function refreshList(){if(!authenticated)return;const d=await api('/api/admin/chats');const box=$('chats');box.replaceChildren();for(const c of d.chats){const btn=document.createElement('button');btn.className='chat'+(selected===c.id?' active':'');btn.textContent=`${c.id.slice(0,8)}… (${c.messageCount})${c.deferredContactModes?.length?' · contacto pendiente':''}`;btn.onclick=async()=>{selected=c.id;$('selected').textContent=`Chat ${selected}`;$('chatPanel').style.display='block';connectChatSocket(selected);await refreshList();await refreshMessages()};box.append(btn)}if(selected&&!d.chats.some(c=>c.id===selected)){selected=null;closeChatSocket();$('chatPanel').style.display='none'}}
 async function refreshMessages(){if(!selected)return;const id=selected;const d=await api(`/api/admin/chats/${id}`);if(id!==selected)return;renderMessages(d.messages);renderContacts(d.deferredContacts||{})};
@@ -67,7 +76,55 @@ function renderContacts(contacts){
  note.textContent='La llamada con #31# solicita ocultar el número. Verifica su funcionamiento con tu operador.';
  if(contacts.phone)el.append(note);
 }
-$('loginForm').onsubmit=async ev=>{ev.preventDefault();try{await api('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('key').value})});$('key').value='';$('error').textContent='';state(true);await refreshList()}catch(e){showError(e)}};
+// Turnstile para el login administrativo. Se reutiliza el widget ya configurado
+// para el hostname de Timbre Virtual; se cambia la accion a admin_login.
+let adminChallengeToken='', adminWidgetId=null, adminChallengeLoading=null;
+function challengeReady(token){
+  adminChallengeToken=token||'';
+  $('adminLoginButton').disabled=!adminChallengeToken;
+  $('adminLoginButton').textContent=adminChallengeToken?'Acceder':'Verificando…';
+  $('loginHelp').textContent=adminChallengeToken?'Comprobación de seguridad completada.':'Verificando el acceso…';
+}
+function resetAdminChallenge(){
+  challengeReady('');
+  if(adminWidgetId!==null && window.turnstile)window.turnstile.reset(adminWidgetId);
+}
+async function setupAdminChallenge(){
+  if(adminWidgetId!==null)return;
+  if(adminChallengeLoading)return adminChallengeLoading;
+  adminChallengeLoading=(async()=>{
+    const config=await api('/api/admin/turnstile-config');
+    if(!config.sitekey)throw Error('Falta TURNSTILE_SITE_KEY.');
+    if(!window.turnstile)await new Promise((resolve,reject)=>{
+      const script=document.createElement('script');
+      script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async=true;
+      script.onload=resolve;
+      script.onerror=()=>reject(Error('No se puede cargar Turnstile; revisa la conexión o el bloqueador.'));
+      document.head.append(script);
+    });
+    if(!window.turnstile)throw Error('No se pudo inicializar Turnstile.');
+    adminWidgetId=window.turnstile.render('#adminTurnstile',{
+      sitekey:config.sitekey,action:'admin_login',appearance:'interaction-only',
+      callback:challengeReady,
+      'expired-callback':()=>challengeReady(''),
+      'error-callback':()=>{challengeReady('');$('loginHelp').textContent='La verificación ha fallado. Recarga para reintentar.';},
+    });
+  })().catch(err=>{showError(err);$('loginHelp').textContent='No se pudo cargar la protección del acceso.';})
+    .finally(()=>{adminChallengeLoading=null;});
+  return adminChallengeLoading;
+}
+$('loginForm').onsubmit=async ev=>{
+  ev.preventDefault();
+  if(!adminChallengeToken){showError(Error('Completa la verificación de seguridad.'));return;}
+  const challenge=adminChallengeToken;
+  $('adminLoginButton').disabled=true;
+  try{
+    await api('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({key:$('key').value,turnstileToken:challenge})});
+    $('key').value='';$('error').textContent='';state(true);await refreshList();
+  }catch(e){showError(e);resetAdminChallenge();}
+};
 
 function vapidBytes(value){const padded=value+'='.repeat((4-value.length%4)%4);const bytes=atob(padded.replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(bytes,c=>c.charCodeAt(0))}
 $('enablePush').onclick=async()=>{
@@ -95,9 +152,63 @@ $('testPush').onclick=async()=>{
 $('refreshChats').onclick=()=>refreshList().catch(showError);
 $('logout').onclick=async()=>{await api('/api/admin/logout',{method:'POST'});state(false)};
 $('sendForm').onsubmit=async e=>{e.preventDefault();if(!selected)return;const text=$('text').value.trim();if(!text)return;try{await api(`/api/admin/chats/${selected}/messages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});$('text').value='';await refreshMessages()}catch(e){showError(e)}};
-$('delete').onclick=async()=>{if(!selected||!confirm('¿Eliminar definitivamente este chat de prueba?'))return;try{await api(`/api/admin/chats/${selected}`,{method:'DELETE'});selected=null;closeChatSocket();$('chatPanel').style.display='none';await refreshList()}catch(e){showError(e)}};
+$('delete').onclick=async()=>{if(!selected||!confirm('¿Eliminar definitivamente esta conversación?'))return;try{await api(`/api/admin/chats/${selected}`,{method:'DELETE'});selected=null;closeChatSocket();$('chatPanel').style.display='none';await refreshList()}catch(e){showError(e)}};
 setInterval(async()=>{if(document.hidden||!authenticated||busy)return;
   if(listSocket?.readyState===WebSocket.OPEN && (!selected||chatSocket?.readyState===WebSocket.OPEN))return;
   busy=true;try{await refreshList();await refreshMessages()}catch(e){if(e.status===401)state(false);else showError(e)}finally{busy=false}},15000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&authenticated){refreshList().catch(showError);refreshMessages().catch(showError)}});
+// PWA administrador: mismos endpoints, cookie y suscripciones Web Push ya existentes.
+// La instalación no da permisos extra ni evita el inicio de sesión.
+let deferredInstallPrompt = null;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+function renderInstallHint() {
+  const button = $('installPwa');
+  const hint = $('installHint');
+  if (standalone()) {
+    button.hidden = true;
+    hint.textContent = 'Panel instalado como aplicación.';
+  } else if (deferredInstallPrompt) {
+    button.hidden = false;
+    hint.textContent = 'También puedes instalarlo desde el menú del navegador.';
+  } else {
+    button.hidden = true;
+    hint.textContent = isIos
+      ? 'En Safari: Compartir → Añadir a pantalla de inicio; después abre el icono.'
+      : 'En Chrome: menú ⋮ → Instalar aplicación (o Añadir a pantalla de inicio).';
+  }
+}
+window.addEventListener('beforeinstallprompt', event => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  renderInstallHint();
+});
+$('installPwa').onclick = async () => {
+  if (!deferredInstallPrompt) return;
+  const prompt = deferredInstallPrompt;
+  deferredInstallPrompt = null;
+  renderInstallHint();
+  try {
+    await prompt.prompt();
+    const choice = await prompt.userChoice;
+    if (choice?.outcome === 'accepted') $('installHint').textContent = 'Instalación aceptada.';
+    else renderInstallHint();
+  } catch (error) {
+    console.warn('PWA install:', error);
+    renderInstallHint();
+  }
+};
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  renderInstallHint();
+});
+renderInstallHint();
+// sw.js permanece inalterado; solo se asegura su registro aunque todavía no
+// se hayan habilitado las notificaciones de este dispositivo.
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' })
+      .catch(error => console.warn('Service worker:', error));
+  });
+}
 api('/api/admin/status').then(d=>{state(d.authenticated);if(d.authenticated)refreshList().catch(showError)}).catch(()=>state(false));})();</script></body></html>
